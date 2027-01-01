@@ -1,0 +1,105 @@
+/// Styled lines and how they wrap.
+namespace bloodpoint.core
+
+/// A piece of text ready to draw.
+@derive(Eq, Show)
+pub struct Text { text: str, style: Style = Style {} }
+
+pub fn Text.plain(text: str) -> Text { Text { text: text.clone() } }
+
+/// How many cells the text takes, including its font size.
+pub fn Text.width(t: Text) -> u64 { std.text.str_width(t.text) * std.num.max(t.style.size, 1).to_u64() }
+
+/// One line. Neighbors with the same style are joined, so that words never break between them.
+@derive(Eq, Show)
+pub struct Line { pieces: Vec<Text> }
+
+pub fn Line.new(pieces: [Text]) -> Line {
+    let joined: Vec<Text> = []
+    for piece in pieces {
+        let last = joined.len()
+        if last > 0 && joined[last - 1].style == piece.style {
+            joined[last - 1].text.push(piece.text)
+        } else {
+            joined.push(piece.clone())
+        }
+    }
+    Line { pieces: joined }
+}
+
+pub fn Line.width(l: Line) -> u64 {
+    let width: u64 = 0
+    for piece in l.pieces { width += piece.width() }
+    width
+}
+
+/// The height of the tallest text in the line, in cells.
+pub fn Line.height(l: Line) -> u64 {
+    let height: u64 = 1
+    for piece in l.pieces { height = std.num.max(height, piece.style.size.to_u64()) }
+    height
+}
+
+/// The byte where the first `cells` cells of text end.
+priv fn cut(text: str, cells: u64) -> u64 {
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        used += std.text.char_width(c.c)
+        if used > cells { break }
+        at += c.len
+    }
+    at
+}
+
+/// Where to break the text so that it fits in `room` cells: at a space if there is one, or else
+/// inside the word.
+priv fn break_at(piece: Text, room: u64) -> u64 {
+    if piece.width() <= room { return piece.text.len() }
+    let cells = std.num.max(room / std.num.max(piece.style.size, 1).to_u64(), 1)
+    let end = cut(piece.text, cells + 1)
+    let at = end
+    while at > 0 {
+        at -= 1
+        if piece.text.byte(at) == ' ' { return at }
+    }
+    let hard = cut(piece.text, cells)
+    // A character wider than all the room still has to go somewhere.
+    if hard > 0 { hard } else { std.text.decode_char(piece.text, 0).len }
+}
+
+/// Splits a line into lines of at most `room` cells, between words where possible.
+pub fn Line.wrap(l: Line, room: u64) -> Vec<Vec<Text>> {
+    let out: Vec<Vec<Text>> = []
+    let next: u64 = 0
+    let held: Option<Text> = .None
+    while held.is_some() || next < l.pieces.len() {
+        let row: Vec<Text> = []
+        let left = room
+        let used: u64 = 0
+        while held.is_some() || next < l.pieces.len() {
+            let piece = if held is .Some(rest) { rest.clone() } else { l.pieces[next].clone() }
+            let at = break_at(piece, left)
+            let rest = piece.text[at..].clone()
+            // Don't start a word here if it would continue on the next row. Like the reference program, let one
+            // character in another style, such as the period after a bold word, hang over the edge.
+            if !rest.is_empty() && !rest.starts_with(" ") && !row.is_empty() || used > room + 1 {
+                held = .Some(piece)
+                break
+            }
+            let head = Text { text: piece.text[0..at].clone(), style: piece.style }
+            used += head.width()
+            left -= std.num.min(left, head.width())
+            row.push(head)
+            if !rest.is_empty() {
+                held = .Some(Text { text: rest.trim_start(), style: piece.style })
+                break
+            }
+            held = .None
+            next += 1
+        }
+        out.push(row)
+    }
+    out
+}

@@ -1,0 +1,136 @@
+/// What the presenter sees: this slide, the next one, the notes, and the time.
+namespace bloodpoint.core
+
+pub struct PresenterView {
+    /// How long the talk has been going.
+    seconds: u64
+    /// Whether that time is counting.
+    running: bool
+    /// The time of day, such as `14:05`.
+    clock: str
+    /// How far down the notes are.
+    scroll: u64
+}
+
+/// Copies another frame onto this one. What doesn't fit is left out.
+pub fn Frame.put(mut f: Frame, other: Frame, row: u64, column: u64) {
+    for y in 0..std.num.min(other.size.height, f.size.height - std.num.min(row, f.size.height)) {
+        for x in 0..std.num.min(other.size.width, f.size.width - std.num.min(column, f.size.width)) {
+            let cell = other.cells[y * other.size.width + x].clone()
+            cell.style.bg = other.background_at(y * other.size.width + x)
+            f.cells[(row + y) * f.size.width + column + x] = cell
+        }
+    }
+    for shown in other.images {
+        let moved = shown
+        moved.at.row += row
+        moved.at.column += column
+        if moved.at.row + moved.at.rows <= f.size.height { f.images.push(moved) }
+    }
+}
+
+priv const QUIET: Style = Style { fg: Option.Some(Color.DarkGrey) }
+
+/// Writes one line of text from a cell on, as far as there is room.
+pub fn Frame.write(mut f: Frame, row: u64, column: u64, text: str, style: Style) {
+    if row >= f.size.height { return }
+    let clean = printable(text)
+    let at: u64 = 0
+    let x = column
+    while at < clean.len() {
+        let end = std.text.next_grapheme(clean, at)
+        let width = std.text.str_width(clean[at..end])
+        if x + width > f.size.width { return }
+        if width > 0 {
+            f.cells[row * f.size.width + x] = Cell { text: clean[at..end].clone(), style }
+            for i in 1..width { f.cells[row * f.size.width + x + i] = Cell { text: "", style } }
+        }
+        x += width
+        at = end
+    }
+}
+
+/// Minutes and seconds, or hours too when there are any.
+pub fn duration(seconds: u64) -> str {
+    let two = "${if seconds / 60 % 60 < 10 { "0" } else { "" }}${seconds / 60 % 60}:${if seconds % 60 < 10 { "0" } else { "" }}${seconds % 60}"
+    if seconds >= 3600 { "${seconds / 3600}:${two}" } else { two }
+}
+
+/// The notes of a slide as rows that fit in `width` cells.
+pub fn Slide.note_rows(s: Slide, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..s.notes.len() {
+        if i > 0 { out.push("") }
+        for line in s.notes[i].trim().lines() {
+            let rows = Line.new([Text.plain(line)]).wrap(std.num.max(width, 1))
+            if rows.is_empty() || line.is_empty() {
+                out.push("")
+                continue
+            }
+            for row in rows {
+                let text = ""
+                for piece in row { text.push(piece.text) }
+                out.push(text)
+            }
+        }
+    }
+    out
+}
+
+/// A slide as it would look on a screen of this size, or a blank one if it can't be drawn.
+priv fn Talk.preview(t: Talk, at: At, size: Size, runs: [RunState]) -> Frame {
+    t.draw(at, Screen.new(size), [], runs) catch { TooSmall { why } => {
+        let frame = Frame.blank(size)
+        frame.write(0, 0, why, QUIET)
+        frame
+    } }
+}
+
+priv fn preview_height(size: Size) -> u64 { std.num.clamp(size.height * 55 / 100, 1, std.num.max(size.height, 3) - 2) }
+
+priv fn note_width(size: Size) -> u64 { size.width - std.num.min(size.width, 4) }
+
+/// How far the notes of a slide can scroll.
+pub fn Talk.hidden_notes(t: Talk, at: At, size: Size) -> u64 {
+    let rows = t.slides[at.slide].note_rows(note_width(size)).len()
+    let room = size.height - std.num.min(size.height, 3 + preview_height(size))
+    rows - std.num.min(rows, room)
+}
+
+/// Draws the presenter's own window.
+pub fn Talk.presenter(t: Talk, at: At, size: Size, runs: [RunState], v: PresenterView) -> Frame {
+    let f = Frame.blank(size)
+    f.background = .Some(.Rgb { r: 12, g: 12, b: 14 })
+    let bright = Style { fg: .Some(.White), bold: true }
+    let time = "${duration(v.seconds)}${if v.running { "" } else { " (stopped)" }}"
+    f.write(0, 1, time, if v.running { bright } else { Style { fg: .Some(.Yellow), bold: true } })
+    let steps = t.slides[at.slide].steps()
+    let where_text = "slide ${at.slide + 1} / ${t.slides.len()}${if steps > 1 { "  step ${at.step + 1} / ${steps}" } else { "" }}"
+    let middle = std.text.str_width(where_text)
+    if size.width > middle { f.write(0, (size.width - middle) / 2, where_text, Style { fg: .Some(.Grey) }) }
+    if size.width > v.clock.len() + 1 { f.write(0, size.width - v.clock.len() - 1, v.clock, bright) }
+
+    // This slide on the left, and the next one, smaller, on the right.
+    let high = preview_height(size)
+    let left = std.num.max(size.width * 6 / 10, 1)
+    f.put(t.preview(at, Size { width: left, height: high }, runs), 2, 0)
+    if size.width > left + 2 {
+        let right = size.width - left - 1
+        let next_high = std.num.max(high * right / left, 1)
+        f.write(1, left + 1, "next", QUIET)
+        if t.next(at) is .Some(next) {
+            f.put(t.preview(next, Size { width: right, height: next_high }, runs), 2, left + 1)
+        } else {
+            f.write(2, left + 1, "This is the end.", QUIET)
+        }
+    }
+
+    let top = 3 + high
+    let rows = t.slides[at.slide].note_rows(note_width(size))
+    let room = size.height - std.num.min(size.height, top)
+    let first = std.num.min(v.scroll, t.hidden_notes(at, size))
+    if rows.is_empty() { f.write(top, 2, "No notes for this slide.", QUIET) }
+    for i in 0..std.num.min(room, rows.len() - first) { f.write(top + i, 2, rows[first + i], Style { fg: .Some(.White) }) }
+    if first + room < rows.len() && size.width > 8 { f.write(size.height - 1, size.width - 8, " J more ", Style { fg: .Some(.Black), bg: .Some(.Grey) }) }
+    f
+}

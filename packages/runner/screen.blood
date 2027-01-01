@@ -1,0 +1,40 @@
+/// Reads what a terminal emulator shows.
+namespace bloodpoint.runner
+
+priv fn from_vt(c: vt.Color) -> Option<bloodpoint.core.Color> {
+    match c {
+        .Default => .None,
+        .Indexed(i) => bloodpoint.core.Color.from_8bit(i.to_u64()),
+        .Rgb { r, g, b } => .Some(.Rgb { r, g, b }),
+    }
+}
+
+/// The visible screen as a frame. Backgrounds are taken cell by cell.
+pub fn screen_frame(t: vt.Terminal) -> bloodpoint.core.Frame {
+    let size = bloodpoint.core.Size { width: t.cols(), height: t.rows() }
+    let frame = bloodpoint.core.Frame.blank(size)
+    for y in 0..size.height {
+        for x in 0..size.width {
+            let cell = t.cell(y, x)
+            let look = t.style_at(y, x)
+            // A cell can hold a character, or only a background.
+            let (text, background) = match cell.content() {
+                .Scalar(c) => (std.text.from_scalar(c), from_vt(look.bg())),
+                .Grapheme(_) => (t.grapheme_at(y, x), from_vt(look.bg())),
+                .BgPalette(i) => (" ", from_vt(.Indexed(i))),
+                .BgRgb { r, g, b } => (" ", from_vt(.Rgb { r, g, b })),
+                .Empty => (if cell.width() is .WideTail { "" } else { " " }, from_vt(look.bg())),
+            }
+            let style = bloodpoint.core.Style {
+                fg: from_vt(look.fg()),
+                bg: background,
+                bold: look.attrs & vt.ATTR_BOLD != 0,
+                italics: look.attrs & vt.ATTR_ITALIC != 0,
+                strikethrough: look.attrs & vt.ATTR_STRIKE != 0,
+                underlined: !(look.underline is .None),
+            }
+            frame.cells[y * size.width + x] = bloodpoint.core.Cell { text: move text, style }
+        }
+    }
+    frame
+}

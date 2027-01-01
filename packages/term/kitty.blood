@@ -1,0 +1,105 @@
+/// The Kitty graphics protocol: https://sw.kovidgoyal.net/kitty/graphics-protocol/
+namespace bloodpoint.term
+
+/// Payloads are split into chunks of at most this many base64 characters.
+priv const CHUNK: u64 = 4096
+
+/// Bytes that send an image once under `id`, without showing it.
+pub fn kitty_send(id: u64, rgba: [u8], width: u64, height: u64) -> str { chunks("f=32,i=${id},s=${width},v=${height}", rgba) }
+
+/// The same for a PNG file, which is far smaller for drawings.
+pub fn kitty_send_png(id: u64, file: [u8]) -> str { chunks("f=100,i=${id}", file) }
+
+priv fn chunks(about: str, bytes: [u8]) -> str {
+    let data = std.enc.base64_str(bytes, .Standard)
+    let out = ""
+    let at: u64 = 0
+    while at < data.len() || at == 0 {
+        let end = std.num.min(at + CHUNK, data.len())
+        let more = if end < data.len() { 1u64 } else { 0u64 }
+        out.push("\u{1b}_G")
+        if at == 0 { out.push("a=t,${about},q=2,") }
+        out.push("m=${more};")
+        out.push(data[at..end])
+        out.push("\u{1b}\\")
+        if end == data.len() { break }
+        at = end
+    }
+    out
+}
+
+/// Bytes that show an image sent earlier, without moving the cursor. `part` cuts it down first.
+pub fn kitty_place(id: u64, at: bloodpoint.core.Placement, part: Option<Part>) -> str {
+    let cut = ""
+    if part is .Some(p) { cut = "x=${p.x},y=${p.y},w=${p.width},h=${p.height}," }
+    "\u{1b}[${at.row + 1};${at.column + 1}H\u{1b}_Ga=p,i=${id},${cut}c=${at.columns},r=${at.rows},z=${at.z_index},C=1,q=2;\u{1b}\\"
+}
+
+/// Bytes that take all images off the screen, but keep them in the terminal for later.
+pub fn kitty_clear() -> str { "\u{1b}_Ga=d,d=a,q=2;\u{1b}\\" }
+
+/// Bytes that make the terminal forget all our images.
+pub fn kitty_forget() -> str { "\u{1b}_Ga=d,d=A,q=2;\u{1b}\\" }
+
+/// A rectangle of an image that is still to be seen while slides change.
+@derive(Copy, Eq, Show)
+pub struct Piece {
+    /// Where it is on the screen.
+    row: u64
+    column: u64
+    rows: u64
+    columns: u64
+    /// Which of the image's own cells is its first.
+    from_row: u64
+    from_column: u64
+}
+
+/// The pieces of an image at `place` on the old or the new slide, given where each cell came from.
+pub fn pieces(origins: [Option<bloodpoint.core.Origin>], size: bloodpoint.core.Size, place: bloodpoint.core.Placement, new: bool) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for row in 0..size.height {
+        let column: u64 = 0
+        while column < size.width {
+            let start = column
+            let first: Option<(u64, u64)> = .None
+            while column < size.width {
+                let found: Option<(u64, u64)> = if origins[row * size.width + column] is .Some(o) && o.new == new {
+                    let (y, x) = (o.at / size.width, o.at % size.width)
+                    let inside = y >= place.row && y < place.row + place.rows && x >= place.column && x < place.column + place.columns
+                    if inside { .Some((y - place.row, x - place.column)) } else { .None }
+                } else { .None }
+                let .Some((y, x)) = found else { break }
+                if first is .Some((top, left)) { if y != top || x != left + column - start { break } } else { first = found }
+                column += 1
+            }
+            let .Some((from_row, from_column)) = first else {
+                column += 1
+                continue
+            }
+            let piece = Piece { row, column: start, rows: 1, columns: column - start, from_row, from_column }
+            // Continue the piece above when this is its next row.
+            let longer = for i in 0..out.len() {
+                let p = out[i]
+                if p.row + p.rows == row && p.column == start && p.columns == piece.columns && p.from_row + p.rows == from_row && p.from_column == from_column {
+                    out[i].rows += 1
+                    break true
+                }
+            } else { false }
+            if !longer { out.push(piece) }
+        }
+    }
+    out
+}
+
+/// Bytes that show one piece of an image sent earlier. `part` is what the whole image shows.
+pub fn kitty_piece(id: u64, piece: Piece, place: bloodpoint.core.Placement, part: Part) -> str {
+    let (left, right) = (piece.from_column * part.width / place.columns, (piece.from_column + piece.columns) * part.width / place.columns)
+    let (top, bottom) = (piece.from_row * part.height / place.rows, (piece.from_row + piece.rows) * part.height / place.rows)
+    let at = bloodpoint.core.Placement { row: piece.row, column: piece.column, rows: piece.rows, columns: piece.columns, z_index: place.z_index }
+    kitty_place(id, at, .Some(Part {
+        x: part.x + left,
+        y: part.y + top,
+        width: std.num.max(right - left, 1),
+        height: std.num.max(bottom - top, 1),
+    }))
+}

@@ -1,0 +1,63 @@
+namespace bloodpoint.compat
+
+priv fn sample() -> bloodpoint.core.Frame {
+    let f = bloodpoint.core.Frame.blank(bloodpoint.core.Size { width: 6, height: 2 })
+    f.cells[1] = bloodpoint.core.Cell { text: "h", style: bloodpoint.core.Style { fg: .Some(.Red) } }
+    f.cells[2] = bloodpoint.core.Cell { text: "i", style: bloodpoint.core.Style { fg: .Some(.Red) } }
+    f
+}
+
+priv fn judged(got: bloodpoint.core.Frame) -> Board {
+    let b = Board {}
+    b.judge(got, sample())
+    b
+}
+
+test "a screen compared with itself is perfect" {
+    assert judged(sample()) == Board { text: Tally { matched: 1, total: 1 }, cells: Tally { matched: 2, total: 2 } }
+    assert matches(sample(), sample())
+}
+
+test "a wrong letter lowers the text and cell scores" {
+    let got = sample()
+    got.cells[2].text = "o"
+    assert judged(got) == Board { text: Tally { matched: 0, total: 1 }, cells: Tally { matched: 1, total: 2 } }
+    assert !matches(got, sample())
+}
+
+test "a wrong color lowers only the cell score" {
+    let got = sample()
+    got.cells[2].style.fg = .Some(.Blue)
+    assert judged(got) == Board { text: Tally { matched: 1, total: 1 }, cells: Tally { matched: 1, total: 2 } }
+    assert !matches(got, sample())
+}
+
+test "a wrong position lowers only the cell score" {
+    let got = bloodpoint.core.Frame.blank(sample().size)
+    got.cells[2] = sample().cells[1].clone()
+    got.cells[3] = sample().cells[2].clone()
+    assert judged(got) == Board { text: Tally { matched: 1, total: 1 }, cells: Tally { matched: 0, total: 3 } }
+}
+
+test "a blank screen earns nothing" {
+    let b = judged(bloodpoint.core.Frame.blank(sample().size))
+    assert b.text.matched == 0 && b.cells.matched == 0
+}
+
+test "a missing image is a mismatch" {
+    let want = sample()
+    let at = bloodpoint.core.Placement { row: 0, column: 0, rows: 1, columns: 1, z_index: 0 }
+    want.images.push(bloodpoint.core.Shown { image: 0, at })
+    assert !matches(sample(), want)
+}
+
+test "any lower score is reported" {
+    let best = Board { cases: Tally { matched: 5, total: 10 }, text: Tally { matched: 5, total: 10 } }
+    assert best.drops(best).is_empty()
+    assert Board { cases: Tally { matched: 4, total: 10 }, text: Tally { matched: 6, total: 10 } }.drops(best) == ["cases"]
+}
+
+test "only a perfect score reads as 100%" {
+    assert Tally { matched: 99_999, total: 100_000 }.points() == 9999
+    assert Tally { matched: 3, total: 3 }.points() == 10_000
+}

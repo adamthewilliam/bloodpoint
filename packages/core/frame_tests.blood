@@ -1,0 +1,10 @@
+namespace bloodpoint.core
+
+test "a blank frame has one space per cell" {
+    let frame = Frame.blank(Size { width: 3, height: 2 })
+    assert frame.rows() == ["   ", "   "]
+}
+
+test "a frame with no height has no rows" {
+    assert Frame.blank(Size { width: 3, height: 0 }).rows().is_empty()
+}

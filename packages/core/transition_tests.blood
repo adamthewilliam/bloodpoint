@@ -1,0 +1,110 @@
+namespace bloodpoint.core
+
+priv fn row_of(text: str) -> Frame {
+    let f = Frame.blank(Size { width: std.text.str_width(text), height: 1 })
+    let at: u64 = 0
+    let column: u64 = 0
+    while at < text.len() {
+        let len = std.text.decode_char(text, at).len
+        f.cells[column].text = text[at..at + len].clone()
+        let wide = std.text.str_width(text[at..at + len])
+        if wide == 2 { f.cells[column + 1].text = "" }
+        column += wide
+        at += len
+    }
+    f
+}
+
+priv fn played(animation: Animation, from: str, to: str, back: bool) -> Vec<str> {
+    let t = Transition { animation }
+    let steps: u64 = if animation == .CollapseHorizontal { 3 } else { 6 }
+    let out: Vec<str> = []
+    for step in 0..=steps { out.push(t.frame(row_of(from), row_of(to), step, steps, back, 1).rows()[0].clone()) }
+    out
+}
+
+test "transitions are the reference program's" {
+    assert played(.CollapseHorizontal, "ABCDEF", "123456", false) == ["ABCDEF", "1BCDE6", "12CD56", "123456"]
+    assert played(.SlideHorizontal, "ABCDEF", "123456", false)[0..3] == ["ABCDEF", "BCDEF1", "CDEF12"][0..]
+    assert played(.SlideHorizontal, "ABCDEF", "123456", true)[0..3] == ["ABCDEF", "6ABCDE", "56ABCD"][0..]
+}
+
+test "a fade changes each cell once" {
+    let rows = played(.Fade, "ABCDEF", "123456", false)
+    for i in 1..rows.len() {
+        for c in 0..6u64 { assert rows[i][c..c + 1] == "123456"[c..c + 1] || rows[i][c..c + 1] == "ABCDEF"[c..c + 1] && rows[i - 1][c..c + 1] == rows[i][c..c + 1] }
+    }
+}
+
+test "transitions start and end on the slides, and never cut characters in half" (seed: u64, mut random: std.Tape) {
+    let slides = ["ab你好cd", "你好你好", "x  y  z ", "👍 ok 👍"]
+    let from = row_of(slides[random.pick(4)])
+    let to = row_of(slides[random.pick(4)])
+    let animations = [Animation.SlideHorizontal, .Fade, .CollapseHorizontal, .BloodCurtain]
+    let t = Transition { animation: animations[random.pick(4)] }
+    let back = random.pick(2) == 0
+    assert t.frame(from, to, 0, 9, back, seed) == from && t.frame(from, to, 9, 9, back, seed) == to
+    let row = t.frame(from, to, 1 + random.pick(8), 9, back, seed)
+    let width: u64 = 0
+    for cell in row.cells { width += std.text.str_width(cell.text) }
+    assert width == from.size.width
+}
+
+priv fn count_of(f: Frame, text: str) -> u64 {
+    let out: u64 = 0
+    for cell in f.cells { if cell.text == text { out += 1 } }
+    out
+}
+
+test "blood covers the old slide, and then uncovers the new one" {
+    let size = Size { width: 40, height: 20 }
+    let (from, to) = (Frame.blank(size), Frame.blank(size))
+    for i in 0..from.cells.len() {
+        from.cells[i].text = "a"
+        to.cells[i].text = "b"
+    }
+    from.background = .Some(.Rgb { r: 0, g: 0, b: 90 })
+    let t = Transition.usual(.BloodCurtain)
+    let (old, new) = (800u64, 0u64)
+    let most: u64 = 0
+    for step in 1..t.frames {
+        let f = t.frame(from, to, step, t.frames, false, 7)
+        let (a, b) = (count_of(f, "a"), count_of(f, "b"))
+        // The old slide only gets smaller, and the new one only larger.
+        assert a <= old && b >= new
+        old = a
+        new = b
+        most = std.num.max(most, 800 - a - b)
+        // Backwards is the same, the other way around.
+        assert t.frame(to, from, t.frames - step, t.frames, true, 7).cells == f.cells
+    }
+    // At some moment most of the screen is blood.
+    assert most > 480 && old < 100 && new > 700
+}
+
+test "origins say which slide every cell came from" (seed: u64, mut random: std.Tape) {
+    let size = Size { width: 1 + random.pick(30), height: 1 + random.pick(12) }
+    let slides: Vec<Frame> = []
+    for n in 0..2u64 {
+        let f = Frame.blank(size)
+        if random.pick(2) == 0 { f.background = .Some(.Rgb { r: 9, g: 9, b: n.to_u8() }) }
+        for at in 0..f.cells.len() { f.cells[at].text = if random.pick(3) == 0 { " " } else { "abcdefgh"[at % 8..at % 8 + 1].clone() } }
+        slides.push(move f)
+    }
+    let back = random.pick(2) == 1
+    for animation in [Animation.SlideHorizontal, .Fade, .CollapseHorizontal, .BloodCurtain] {
+        let t = Transition { animation }
+        let steps: u64 = 9
+        for step in 0..=steps {
+            let shown = t.frame(slides[0], slides[1], step, steps, back, 5)
+            let origins = t.origins(slides[0], slides[1], step, steps, back, 5)
+            assert origins.len() == shown.cells.len()
+            for at in 0..origins.len() {
+                if origins[at] is .Some(o) { assert shown.cells[at].text == slides[if o.new { 1u64 } else { 0u64 }].cells[o.at].text }
+                // Only the blood belongs to neither.
+                if animation != .BloodCurtain { assert origins[at].is_some() }
+                if step == 0 || step == steps { assert origins[at] == .Some(Origin { new: step == steps, at }) }
+            }
+        }
+    }
+}

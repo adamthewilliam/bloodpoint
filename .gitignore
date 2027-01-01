@@ -1,0 +1,6 @@
+.blood/
+/build/
+/.tools/
+*.o
+*.wasm
+.DS_Store

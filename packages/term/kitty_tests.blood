@@ -1,0 +1,56 @@
+namespace bloodpoint.term
+
+test "an image arrives with the same pixels, size and position" (seed: u64, mut random: std.Tape) {
+    let width = 1 + random.pick(60)
+    let height = 1 + random.pick(60)
+    let pixels: Vec<u8> = []
+    for _ in 0..width * height * 4 { pixels.push(random.pick(256).to_u8()) }
+
+    let screen = vt.Terminal.new(24, 80)
+    screen.feed_str(kitty_send(7, pixels, width, height))
+    screen.feed_str(kitty_place(7, bloodpoint.core.Placement { row: 3, column: 5, rows: 4, columns: 9, z_index: 0 - 2 }, .None))
+
+    let .Some(index) = screen.sink.kitty.get_image(7) else { std.test.fail_msg("no image"); return }
+    let image: view vt.KittyImage = screen.sink.kitty.images[index]
+    assert image.width.to_u64() == width && image.height.to_u64() == height
+    let .Rgba(got) = image.root else { std.test.fail_msg("not RGBA"); return }
+    assert got.view_of() == pixels.view_of()
+
+    let placed = screen.kitty_placements_sorted(false)
+    assert placed.len() == 1 && placed[0].cols == 9 && placed[0].rows == 4 && placed[0].z_index == 0 - 2
+    assert placed[0].anchor is .Absolute { abs_row: 3, col: 5, .. }
+}
+
+test "pieces show each visible cell of an image once, and nothing else" (seed: u64, mut random: std.Tape) {
+    let size = bloodpoint.core.Size { width: 2 + random.pick(30), height: 2 + random.pick(12) }
+    let place = bloodpoint.core.Placement {
+        row: random.pick(size.height), column: random.pick(size.width),
+        rows: 1 + random.pick(size.height), columns: 1 + random.pick(size.width), z_index: 0 - 2,
+    }
+    let slide = bloodpoint.core.Frame.blank(size)
+    slide.background = .Some(.Rgb { r: 1, g: 2, b: 3 })
+    for animation in [bloodpoint.core.Animation.SlideHorizontal, .CollapseHorizontal, .BloodCurtain] {
+        let t = bloodpoint.core.Transition { animation }
+        let origins = t.origins(slide, slide, 1 + random.pick(8), 9, random.pick(2) == 1, random.pick(100))
+        for new in [false, true] {
+            let seen: Vec<Option<(u64, u64)>> = Vec.filled(origins.len(), .None)
+            for p in pieces(origins, size, place, new) {
+                for y in 0..p.rows {
+                    for x in 0..p.columns {
+                        let at = (p.row + y) * size.width + p.column + x
+                        assert seen[at].is_none()
+                        seen[at] = .Some((place.row + p.from_row + y, place.column + p.from_column + x))
+                    }
+                }
+            }
+            for at in 0..origins.len() {
+                let want: Option<(u64, u64)> = .None
+                if origins[at] is .Some(o) && o.new == new {
+                    let (y, x) = (o.at / size.width, o.at % size.width)
+                    if y >= place.row && y < place.row + place.rows && x >= place.column && x < place.column + place.columns { want = .Some((y, x)) }
+                }
+                assert seen[at] == want
+            }
+        }
+    }
+}

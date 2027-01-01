@@ -1,0 +1,25 @@
+<!-- alignment: left -->
+<!-- alignment: center -->
+<!-- alignment: right -->
+<!-- bg_image: {path: bg.png} -->
+<!-- bg_image: {path: bg.png, fit: cover, opacity: 80} -->
+<!-- column: 0 -->
+<!-- end_slide -->
+<!-- font_size: 2 -->
+<!-- include: file.md -->
+<!-- incremental_lists: true -->
+<!-- incremental_lists: false -->
+<!-- incremental_tables: true -->
+<!-- incremental_tables: false -->
+<!-- column_layout: [1, 2] -->
+<!-- jump_to_middle -->
+<!-- list_item_newlines: 2 -->
+<!-- new_line -->
+<!-- new_lines: 2 -->
+<!-- no_footer -->
+<!-- pause -->
+<!-- reset_layout -->
+<!-- skip_slide -->
+<!-- speaker_note: Your note here -->
+<!-- snippet_output: identifier -->
+<!-- comment: hi mom -->

@@ -1,0 +1,133 @@
+/// Pictures as pixels, and what terminals need to show them.
+namespace bloodpoint.term
+
+/// Four bytes for each pixel: red, green, blue and how solid it is.
+@derive(Eq, Show)
+pub struct Picture { width: u64, height: u64, pixels: Vec<u8> }
+
+/// A rectangle of pixels inside a picture.
+@derive(Copy)
+pub struct Part { x: u64, y: u64, width: u64, height: u64 }
+
+/// The largest part from the middle that has the same shape as the screen.
+pub fn Picture.middle(p: Picture, screen_width: u64, screen_height: u64) -> Part {
+    let whole = Part { x: 0, y: 0, width: p.width, height: p.height }
+    if screen_width == 0 || screen_height == 0 { return whole }
+    if p.width * screen_height > p.height * screen_width {
+        let width = std.num.max(p.height * screen_width / screen_height, 1)
+        return Part { x: (p.width - width) / 2, y: 0, width, height: p.height }
+    }
+    let height = std.num.max(p.width * screen_height / screen_width, 1)
+    Part { x: 0, y: (p.height - height) / 2, width: p.width, height }
+}
+
+/// A part of the picture at another size. Each new pixel is the average of the ones it covers.
+pub fn Picture.sized(p: Picture, part: Part, width: u64, height: u64, opacity: u64) -> Picture {
+    let pixels: Vec<u8> = []
+    for y in 0..height {
+        let top = part.y + y * part.height / height
+        let bottom = std.num.max(part.y + (y + 1) * part.height / height, top + 1)
+        for x in 0..width {
+            let left = part.x + x * part.width / width
+            let right = std.num.max(part.x + (x + 1) * part.width / width, left + 1)
+            let sums: [u64; 4] = [0, 0, 0, 0]
+            for row in top..bottom {
+                for column in left..right {
+                    let at = (row * p.width + column) * 4
+                    let solid = p.pixels[at + 3].to_u64()
+                    for c in 0..3u64 { sums[c] += p.pixels[at + c].to_u64() * solid }
+                    sums[3] += solid
+                }
+            }
+            for c in 0..3u64 { pixels.push(if sums[3] == 0 { 0u8 } else { (sums[c] / sums[3]).to_u8() }) }
+            pixels.push((sums[3] / ((bottom - top) * (right - left)) * opacity / 100).to_u8())
+        }
+    }
+    Picture { width, height, pixels }
+}
+
+priv fn mix(front: u8, back: u8, solid: u64) -> u8 {
+    ((front.to_u64() * solid + back.to_u64() * (255 - solid)) / 255).to_u8()
+}
+
+/// The color of a pixel in front of a background.
+priv fn Picture.over(p: Picture, x: u64, y: u64, behind: (u8, u8, u8)) -> bloodpoint.core.Color {
+    let at = (y * p.width + x) * 4
+    let solid = p.pixels[at + 3].to_u64()
+    .Rgb { r: mix(p.pixels[at], behind.0, solid), g: mix(p.pixels[at + 1], behind.1, solid), b: mix(p.pixels[at + 2], behind.2, solid) }
+}
+
+/// Draws a picture as cells, for terminals that can't show images. Two pixels fit in each cell.
+pub fn paint_blocks(mut frame: bloodpoint.core.Frame, shown: bloodpoint.core.Shown, picture: Picture) {
+    let place = shown.at
+    let part = if shown.cover { picture.middle(place.columns, place.rows * 2) } else { Part { x: 0, y: 0, width: picture.width, height: picture.height } }
+    let small = picture.sized(part, place.columns, place.rows * 2, shown.opacity)
+    for row in 0..place.rows {
+        for column in 0..place.columns {
+            let (y, x) = (place.row + row, place.column + column)
+            if y >= frame.size.height || x >= frame.size.width { continue }
+            let at = y * frame.size.width + x
+            let behind = match frame.background_at(at) { .Some(.Rgb { r, g, b }) => (r, g, b), _ => (0u8, 0u8, 0u8) }
+            let top = small.over(column, row * 2, behind)
+            let bottom = small.over(column, row * 2 + 1, behind)
+            // Text stays readable in front of the picture.
+            if frame.cells[at].text == " " && place.z_index < 0 {
+                frame.cells[at] = bloodpoint.core.Cell { text: "▀", style: bloodpoint.core.Style { fg: .Some(top), bg: .Some(bottom) } }
+            } else {
+                frame.cells[at].style.bg = .Some(bottom)
+            }
+        }
+    }
+}
+
+/// Bytes for terminals with iTerm2's image protocol. `file` is a whole image file, such as a PNG.
+pub fn iterm2_place(file: [u8], at: bloodpoint.core.Placement) -> str {
+    let size = "width=${at.columns};height=${at.rows};preserveAspectRatio=0"
+    "\u{1b}[${at.row + 1};${at.column + 1}H\u{1b}]1337;File=inline=1;size=${file.len()};${size}:${std.enc.base64_str(file, .Standard)}\u{7}"
+}
+
+priv fn level(value: u8, nudge: u64) -> u64 { std.num.min((value.to_u64() + nudge) / 51, 5) }
+
+/// Bytes for terminals with Sixel images, which have a palette. We use 6 levels of each color.
+pub fn sixel_place(p: Picture, at: bloodpoint.core.Placement) -> str {
+    let out = "\u{1b}[${at.row + 1};${at.column + 1}H\u{1b}P0;1q\"1;1;${p.width};${p.height}"
+    for i in 0..216u64 { out.push("#${i};2;${i / 36 * 20};${i / 6 % 6 * 20};${i % 6 * 20}") }
+    for band in 0..(p.height + 5) / 6 {
+        let used: Vec<bool> = Vec.filled(216, false)
+        let colors: Vec<u64> = Vec.filled(p.width * 6, 999)
+        for y in 0..6u64 {
+            let row = band * 6 + y
+            if row >= p.height { break }
+            for x in 0..p.width {
+                let i = (row * p.width + x) * 4
+                if p.pixels[i + 3] < 128 { continue }
+                // Ordered dithering hides the steps between the levels.
+                let nudge: u64 = [0u64, 32, 8, 40, 48, 16, 56, 24][(x % 4 + row % 2 * 4)] * 51 / 64
+                let color = level(p.pixels[i], nudge) * 36 + level(p.pixels[i + 1], nudge) * 6 + level(p.pixels[i + 2], nudge)
+                colors[y * p.width + x] = color
+                used[color] = true
+            }
+        }
+        for color in 0..216u64 {
+            if !used[color] { continue }
+            out.push("#${color}")
+            let run: u64 = 0
+            let last: u8 = 0
+            for x in 0..=p.width {
+                let bits: u8 = 0
+                if x < p.width { for y in 0..6u64 { if colors[y * p.width + x] == color { bits |= 1u8 << y.to_u8() } } }
+                if x > 0 && (x == p.width || bits != last) {
+                    let shape = std.text.from_scalar((last + 63).to_u32())
+                    if run > 3 { out.push("!${run}${shape}") } else { for _ in 0..run { out.push(shape) } }
+                    run = 0
+                }
+                last = bits
+                run += 1
+            }
+            out.push("$$")
+        }
+        out.push("-")
+    }
+    out.push("\u{1b}\\")
+    out
+}

@@ -1,0 +1,84 @@
+/// The outside of a PDF file: numbered objects, and where each of them starts.
+namespace bloodpoint.pdf
+
+struct File { objects: Vec<std.bytes.Bytes> }
+
+/// Makes room for an object that is written later. Returns its number.
+fn File.reserve(mut f: File) -> u64 {
+    f.objects.push(std.bytes.Bytes.new())
+    f.objects.len()
+}
+
+fn File.put(mut f: File, number: u64, text: str) {
+    f.objects[number - 1].clear()
+    f.objects[number - 1].push_str(text)
+}
+
+fn File.add(mut f: File, text: str) -> u64 {
+    let number = f.reserve()
+    f.put(number, text)
+    number
+}
+
+/// Adds data, compressed unless `entries` already say how it is packed.
+fn File.stream(mut f: File, entries: str, data: [u8]) -> u64 {
+    let packed = entries.contains("/Filter")
+    let small: Vec<u8> = if packed { [] } else { std.compress.deflate.deflate_zlib(data) }
+    let number = f.reserve()
+    let length = if packed { data.len() } else { small.len() }
+    let filter = if packed { "" } else { "/Filter /FlateDecode " }
+    f.put(number, "<< ${entries} ${filter}/Length ${length} >>\nstream\n")
+    if packed { f.objects[number - 1].push_bytes(data) } else { f.objects[number - 1].push_bytes(small) }
+    f.objects[number - 1].push_str("\nendstream")
+    number
+}
+
+/// The whole file. `root` and `info` are the numbers of those objects.
+fn File.bytes(f: File, root: u64, info: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    // The second line tells other programs that this isn't text.
+    out.push_str("%PDF-1.7\n%")
+    out.push_bytes([0xe2, 0xe3, 0xcf, 0xd3, 0x0a])
+    let starts: Vec<u64> = []
+    for i in 0..f.objects.len() {
+        starts.push(out.len())
+        out.push_str("${i + 1} 0 obj\n")
+        out.push_bytes(f.objects[i].view_of())
+        out.push_str("\nendobj\n")
+    }
+    let table = out.len()
+    out.push_str("xref\n0 ${f.objects.len() + 1}\n0000000000 65535 f \n")
+    for start in starts { out.push_str("${std.text.repeat("0", 10 - "${start}".len())}${start} 00000 n \n") }
+    out.push_str("trailer\n<< /Size ${f.objects.len() + 1} /Root ${root} 0 R /Info ${info} 0 R >>\nstartxref\n${table}\n%%EOF\n")
+    out.view_of().to_vec()
+}
+
+const DIGITS: str = "0123456789ABCDEF"
+
+fn hex(value: u64) -> str {
+    let out = ""
+    for shift in [12u64, 8, 4, 0] {
+        let digit = (value >> shift) & 15
+        out.push(DIGITS[digit..digit + 1])
+    }
+    out
+}
+
+/// Text as UTF-16, in hexadecimal.
+fn utf16(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        at += c.len
+        let code: u64 = c.c.to_u64()
+        if code < 0x10000 { out.push(hex(code)) } else {
+            out.push(hex(0xd800 + (code - 0x10000) / 1024))
+            out.push(hex(0xdc00 + (code - 0x10000) % 1024))
+        }
+    }
+    out
+}
+
+/// Text for titles.
+fn title(text: str) -> str { "<FEFF${utf16(text)}>" }

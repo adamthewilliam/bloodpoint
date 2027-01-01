@@ -1,0 +1,203 @@
+/// Turns a talk into one HTML file that shows the same slides without anything else installed.
+namespace bloodpoint.web
+
+/// Every grid that a page may use.
+pub fn all_sizes() -> Vec<bloodpoint.core.Size> {
+    let out: Vec<bloodpoint.core.Size> = []
+    for sizes in [bloodpoint.core.WIDE, bloodpoint.core.SQUARE, bloodpoint.core.TALL] { for size in sizes { out.push(size) } }
+    out
+}
+
+pub struct Page { html: str, overflows: Vec<bloodpoint.core.Overflow> }
+
+/// Rows, styles and pictures that frames share.
+priv struct Shared {
+    rows: Vec<str>
+    row_index: std.Map<str, u64>
+    styles: Vec<str>
+    style_index: std.Map<str, u64>
+}
+
+/// JSON that is safe inside a `<script>`, whatever is in the deck.
+priv fn json(text: str) -> str {
+    std.json.encode(text.clone()).replace("<", "\\u003c").replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029")
+}
+
+pub fn css(color: bloodpoint.core.Color) -> str {
+    let (r, g, b) = color.rgb()
+    "#${hex(r)}${hex(g)}${hex(b)}"
+}
+
+priv fn hex(byte: u8) -> str {
+    let digits = "0123456789abcdef"
+    let (high, low) = ((byte / 16).to_u64(), (byte % 16).to_u64())
+    "${digits[high..high + 1]}${digits[low..low + 1]}"
+}
+
+priv const TEXT: str = "#dddddd"
+priv const PAPER: str = "#111111"
+
+priv fn Shared.style(mut s: Shared, style: bloodpoint.core.Style, background: Option<bloodpoint.core.Color>) -> u64 {
+    let color = if style.fg is .Some(fg) { css(fg) } else { TEXT.clone() }
+    let behind = if background is .Some(bg) { "\"${css(bg)}\"" } else { "null" }
+    let flags = (if style.bold { 1u64 } else { 0 }) + (if style.italics { 2u64 } else { 0 }) + (if style.underlined { 4u64 } else { 0 })
+        + (if style.strikethrough { 8u64 } else { 0 }) + (if style.superscript { 16u64 } else { 0 })
+    let text = "[\"${color}\",${behind},${flags},${style.size}]"
+    if (try s.style_index.get(text)) is .Ok(known) { return known }
+    s.styles.push(text.clone())
+    s.style_index.insert(text, s.styles.len() - 1)
+    s.styles.len() - 1
+}
+
+/// Whether browsers are sure to draw this one cell wide next to other letters.
+priv fn is_plain(text: str) -> bool { text.len() == 1 }
+
+/// One row as `[column, width, text, style]` for each piece. Cells without anything are left out.
+priv fn Shared.row(mut s: Shared, frame: bloodpoint.core.Frame, row: u64) -> u64 {
+    let pieces: Vec<str> = []
+    let width = frame.size.width
+    let column: u64 = 0
+    while column < width {
+        let at = row * width + column
+        let cell: view bloodpoint.core.Cell = frame.cells[at]
+        let background: Option<bloodpoint.core.Color> = if frame.background_at(at) == frame.background { .None } else { frame.background_at(at) }
+        let start = column
+        let text = cell.text.clone()
+        column += 1
+        if text.is_empty() { continue }
+        let style = cell.style
+        style.code = false
+        style.bg = .None
+        // The rest of a wide or large character.
+        while column < width && frame.cells[row * width + column].text.is_empty() { column += 1 }
+        let empty = text == " " && background.is_none() && !style.underlined && !style.strikethrough
+        if empty { continue }
+        if is_plain(text) && column == start + 1 {
+            while column < width {
+                let next: view bloodpoint.core.Cell = frame.cells[row * width + column]
+                let other = next.style
+                other.code = false
+                other.bg = .None
+                let behind: Option<bloodpoint.core.Color> = if frame.background_at(row * width + column) == frame.background { .None } else {
+                    frame.background_at(row * width + column)
+                }
+                if !is_plain(next.text) || other != style || behind != background { break }
+                text.push(next.text)
+                column += 1
+            }
+            // Spaces at the end that show nothing.
+            if background.is_none() && !style.underlined && !style.strikethrough { text = text.trim_end().clone() }
+        }
+        pieces.push("[${start},${column - start},${json(text)},${s.style(style, background)}]")
+    }
+    let text = "[${std.text.join(pieces, ",")}]"
+    if (try s.row_index.get(text)) is .Ok(known) { return known }
+    s.rows.push(text.clone())
+    s.row_index.insert(text, s.rows.len() - 1)
+    s.rows.len() - 1
+}
+
+/// The text the page hands to screen readers for a frame.
+pub fn accessible_text(frame: bloodpoint.core.Frame) -> str {
+    let lines = frame.rows().map { row => row.trim() }.filter { row => !row.is_empty() }
+    std.text.join(lines, "\n")
+}
+
+priv fn Shared.frame(mut s: Shared, frame: bloodpoint.core.Frame) -> str {
+    let rows: Vec<str> = []
+    for row in 0..frame.size.height { rows.push("${s.row(frame, row)}") }
+    let out = "{\"r\":[${std.text.join(rows, ",")}],\"t\":${json(accessible_text(frame))}"
+    if frame.background is .Some(color) { out.push(",\"b\":\"${css(color)}\"") }
+    let images: Vec<str> = []
+    for i in frame.images {
+        images.push("[${i.image},${i.at.column},${i.at.row},${i.at.columns},${i.at.rows},${if i.cover { 1u64 } else { 0u64 }},${i.opacity}]")
+    }
+    if !images.is_empty() { out.push(",\"i\":[${std.text.join(images, ",")}]") }
+    let links = frame.links().map { l => "[${l.column},${l.row},${l.width},${json(l.url)}]" }
+    if !links.is_empty() { out.push(",\"l\":[${std.text.join(links, ",")}]") }
+    out.push("}")
+    out
+}
+
+priv fn kind_of(bytes: [u8]) -> str {
+    if bytes.len() > 3 && bytes[0] == 0x89 { return "image/png" }
+    if bytes.len() > 3 && bytes[0] == 'G' { return "image/gif" }
+    if bytes.len() > 3 && bytes[0] == 0xff { return "image/jpeg" }
+    if bytes.len() > 3 && bytes[0] == 'R' { return "image/webp" }
+    "application/octet-stream"
+}
+
+priv fn escaped(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+priv fn hash(text: str) -> str { "'sha256-${std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(text)), .Standard)}'" }
+
+/// The page for a talk. `runs` is what code blocks have shown, if they were allowed to run.
+/// Speaker notes are never part of it.
+pub fn page(talk: bloodpoint.core.Talk, runs: [bloodpoint.core.RunState], name: str, transition: Option<bloodpoint.core.Transition>) -> Page {
+    let shapes = [talk.draw_fitting(runs, bloodpoint.core.WIDE), talk.draw_fitting(runs, bloodpoint.core.SQUARE), talk.draw_fitting(runs, bloodpoint.core.TALL)]
+    let shared = Shared { rows: [], row_index: std.Map.new<str, u64>(), styles: [], style_index: std.Map.new<str, u64>() }
+    let drawn: Vec<str> = []
+    let overflows: Vec<bloodpoint.core.Overflow> = []
+    for shape in shapes {
+        for o in shape.overflows { if !(overflows.any { known => known.slide == o.slide }) { overflows.push(o) } }
+        let slides: Vec<str> = []
+        for frames in shape.slides {
+            let steps: Vec<str> = []
+            for frame in frames { steps.push(shared.frame(frame)) }
+            slides.push("[${std.text.join(steps, ",")}]")
+        }
+        drawn.push("{\"columns\":${shape.size.width},\"rows\":${shape.size.height},\"slides\":[${std.text.join(slides, ",")}]}")
+    }
+    let images = talk.images.map { i => "\"data:${kind_of(i.bytes)};base64,${std.enc.base64_str(i.bytes, .Standard)}\"" }
+    let titles = talk.slides.map { s => json(s.title_text()) }
+    let base = if talk.theme.base.bg is .Some(color) { css(color) } else { PAPER.clone() }
+    let data = std.text.join([
+        "{\"titles\":[${std.text.join(titles, ",")}]",
+        "\"base\":\"${base}\"",
+        if transition is .Some(t) { "\"transition\":{\"style\":\"${t.animation.name()}\",\"ms\":${t.duration_ms}}" } else { "\"transition\":null" },
+        "\"cycle\":${talk.options.cycle_presentation}",
+        "\"images\":[${std.text.join(images, ",")}]",
+        "\"styles\":[${std.text.join(shared.styles, ",")}]",
+        "\"rows\":[${std.text.join(shared.rows, ",")}]",
+        "\"shapes\":[${std.text.join(drawn, ",")}]}",
+    ], ",\n")
+    // For browsers without scripts, and for search.
+    let readable = ""
+    for frames in shapes[0].slides { readable.push("<section><pre>${escaped(accessible_text(frames[frames.len() - 1]))}</pre></section>\n") }
+    let policy = "default-src 'none'; img-src data:; font-src data:; style-src ${hash(PAGE_CSS)} ${hash(ICONS_CSS)} ${hash(NO_SCRIPT_CSS)}; script-src ${hash(PAGE_JS)}; base-uri 'none'; form-action 'none'"
+    let html = std.text.join([
+        "<!doctype html>",
+        "<html lang=\"en\">",
+        "<meta charset=\"utf-8\">",
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"${policy}\">",
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+        "<meta name=\"generator\" content=\"Bloodpoint\">",
+        "<title>${escaped(name)}</title>",
+        "<style>${PAGE_CSS}</style>",
+        "<style>${ICONS_CSS}</style>",
+        "<div id=\"stage\" class=\"stage\" aria-hidden=\"true\"></div>",
+        "<main id=\"reader\" class=\"sr\" aria-live=\"polite\"></main>",
+        "<dialog id=\"slides\" aria-label=\"Slides\"><ol></ol></dialog>",
+        KEYS_BOX,
+        "<noscript><style>${NO_SCRIPT_CSS}</style>\n${readable}</noscript>",
+        "<script type=\"application/json\" id=\"deck\">${data}</script>",
+        "<script>${PAGE_JS}</script>",
+        "",
+    ], "\n")
+    Page { html, overflows }
+}
+
+/// Alerts have icons that most computers have no font for.
+priv const ICONS_CSS: str = "@font-face { font-family: Icons; src: url(data:font/ttf;base64,${bloodpoint.font.ICONS_BASE64}); }"
+
+priv const NO_SCRIPT_CSS: str = "html, body { overflow: auto; color: #ddd; }"
+
+priv const KEYS_BOX: str = "<dialog id=\"keys\" aria-label=\"Keys\"><table>
+<tr><td>Next<td>Right, Space, l, j, or tap
+<tr><td>Back<td>Left, h, k, or tap on the left
+<tr><td>Next or previous slide<td>n, p
+<tr><td>Show the whole slide<td>s
+<tr><td>First, last, fifth slide<td>gg, G, 5G
+<tr><td>List of slides<td>o
+<tr><td>Full screen<td>f
+</table></dialog>"

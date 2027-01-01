@@ -1,0 +1,1256 @@
+/// Turns a deck's elements into slides, following the reference program's rules for spacing and state.
+namespace bloodpoint.core
+
+@derive(Copy, Eq)
+priv enum Last {
+    Nothing
+    /// The last top-level list item shown, so that a list can continue after a pause.
+    List(u64)
+    Other
+}
+
+@derive(Copy, Eq)
+priv enum ColumnState {
+    None
+    Ready { count: u64 }
+    Inside { column: u64, count: u64 }
+}
+
+/// What commands and earlier elements on the slide have set up.
+priv struct State {
+    /// Whether the element being read shouldn't be followed by an empty line.
+    tight: bool = false
+    no_footer: bool = false
+    must_enter_column: bool = false
+    ended_in_list: bool = false
+    last: Last = .Nothing
+    incremental_lists: Option<bool> = .None
+    incremental_tables: Option<bool> = .None
+    list_item_lines: Option<u64> = .None
+    columns: ColumnState = .None
+    title: Option<Vec<Text>> = .None
+    font_size: Option<u64> = .None
+    align: Option<Alignment> = .None
+    skip: bool = false
+    columns_at: Position = Position { line: 1, column: 1 }
+    /// Where in the current steps this slide's background goes, and in which chunk.
+    background: Option<ImageOp> = .None
+    notes: Vec<str> = []
+}
+
+/// The slide number of runs on slides that aren't shown.
+priv const SKIPPED: u64 = std.u64.MAX
+
+/// The details from the front matter that footers can show.
+priv struct About {
+    title: Option<str> = .None
+    sub_title: Option<str> = .None
+    event: Option<str> = .None
+    location: Option<str> = .None
+    date: Option<str> = .None
+    author: Option<str> = .None
+    authors: Vec<str> = []
+}
+
+priv struct Builder {
+    options: Options
+    theme: Theme
+    ops: Vec<Op>
+    /// For each code block since the last pause, how many steps its lines take.
+    turns: Vec<u64>
+    chunks: Vec<Chunk>
+    slides: Vec<Slide>
+    without_footer: Vec<u64>
+    state: State
+    about: About
+    images: Vec<LoadedImage>
+    runs: Vec<Run>
+    /// Runs whose output is shown somewhere else, by name.
+    named: Vec<(str, u64, CodeInfo)>
+    executors: Tree
+    /// Files being read, outermost first, to catch files that include each other.
+    open: Vec<str>
+    files: Vec<str>
+}
+
+/// Reads a deck and everything it refers to.
+pub fn Talk.open(path: str, setup: Setup) -> Talk needs { Files } fails { DeckError } {
+    let bytes = Files.read(path) catch { MissingFile { .. } => fail whole("could not read ${path}") }
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { at } => fail whole("${path} is not UTF-8 at byte ${at}") }
+    Talk.read(path, text, setup)?
+}
+
+/// Reads a deck from text. `path` is where it would be, so that images can be found next to it.
+pub fn Talk.read(path: str, text: str, setup: Setup) -> Talk needs { Files } fails { DeckError } {
+    let elements = read_markdown(text)?
+    let b = Builder {
+        options: setup.options.clone(),
+        theme: Theme.read(setup.theme, setup.options.font_size_supported) catch { ThemeError { why } => fail whole(why) },
+        ops: [],
+        turns: [],
+        chunks: [],
+        slides: [],
+        without_footer: [],
+        state: State {},
+        about: About {},
+        images: [],
+        runs: [],
+        named: [],
+        executors: setup.executors.over(Tree.parse(EXECUTORS) catch { BadYaml { why, .. } => fail whole(why) }),
+        open: [path.clone()],
+        files: [path.clone()],
+    }
+    let start: u64 = 0
+    if elements.len() > 0 && elements[0].element is .FrontMatter(front) {
+        b.front_matter(front, setup)?
+        start = 1
+    }
+    if b.ops.is_empty() { b.start_slide()? }
+    for i in start..elements.len() { b.element(elements[i])? }
+    if !b.ops.is_empty() || !b.chunks.is_empty() { b.end_slide()? }
+    if b.slides.is_empty() { b.end_slide()? }
+    let total = b.slides.len()
+    for i in 0..total {
+        if !b.without_footer.contains(i) { b.slides[i].footer = b.footer(i + 1, total)? }
+    }
+    let Builder { slides, theme, options, images, runs, files, about, .. } = b
+    Talk { slides, theme, options, images, runs, files, title: about.title }
+}
+
+priv fn whole(why: str) -> DeckError { DeckError { line: 1, column: 1, why: why.clone() } }
+
+priv fn Builder.wrong(b: Builder, at: Position, why: str) -> DeckError {
+    let file = if b.open.len() > 1 { b.open[b.open.len() - 1].clone() } else { "" }
+    DeckError { line: at.line, column: at.column, why: why.clone(), file }
+}
+
+priv fn Builder.font_size(b: Builder) -> u64 {
+    if b.options.font_size_supported { std.num.clamp(b.state.font_size ?? 1, 1, 7) } else { 1 }
+}
+
+priv fn Builder.breaks(mut b: Builder, count: u64) { for _ in 0..count { b.ops.push(.Break) } }
+
+/// Gives every piece of a line its meaning in the theme.
+priv fn Builder.resolve(b: Builder, line: [RawText], at: Position) -> Vec<Text> fails { DeckError } {
+    let out: Vec<Text> = []
+    for piece in line {
+        let style = b.theme.palette.style(piece.style) catch { ThemeError { why } => fail b.wrong(at, why) }
+        out.push(Text { text: piece.text.clone(), style })
+    }
+    out
+}
+
+/// Colors for inline code, bold and italics come from the theme.
+priv fn Builder.themed(b: Builder, mut piece: Text) {
+    if piece.style.code { piece.style.merge(b.theme.inline_code) }
+    if piece.style.bold { piece.style.merge(b.theme.bold) }
+    if piece.style.italics { piece.style.merge(b.theme.italics) }
+}
+
+priv fn styled(mut line: Vec<Text>, style: Style) { for i in 0..line.len() { line[i].style.merge(style) } }
+
+priv fn Builder.text(mut b: Builder, move line: Vec<Text>, role: Role) {
+    let align = b.state.align ?? b.theme.alignment(role)
+    b.aligned(move line, align)
+}
+
+priv fn Builder.aligned(mut b: Builder, move line: Vec<Text>, align: Alignment) {
+    if line.is_empty() { return }
+    let size = b.font_size()
+    for i in 0..line.len() {
+        let piece = line[i].clone()
+        b.themed(mut piece)
+        if size > 1 { piece.style.size = size.to_u8() }
+        line[i] = piece
+    }
+    b.ops.push(.Text { line: Line.new(line), align })
+}
+
+// --- Slides -------------------------------------------------------------------------------------
+
+/// The empty slide everything else goes on.
+priv fn Builder.start_slide(mut b: Builder) needs { Files } fails { DeckError } {
+    b.ops.push(.Colors { fg: b.theme.base.fg, bg: b.theme.base.bg })
+    b.ops.push(.Clear)
+    if b.theme.background is .Some(background) {
+        let op = b.background(background.clone(), Position { line: 1, column: 1 })?
+        b.state.background = .Some(op)
+    }
+    b.ops.push(.Area { margin: b.theme.margin, top: 0, bottom: b.theme.footer.height() })
+    b.ops.push(.Break)
+}
+
+priv fn Builder.end_slide(mut b: Builder) needs { Files } fails { DeckError } {
+    let ops = std.mem.replace(mut b.ops, [])
+    let only_breaks = true
+    for op in ops { if !(op is .Break) { only_breaks = false } }
+    // A pause right before the end of a slide adds nothing.
+    if b.chunks.is_empty() || !only_breaks { b.chunks.push(Chunk { ops, turns: std.mem.replace(mut b.turns, []) }) }
+    b.turns = []
+    let chunks = std.mem.replace(mut b.chunks, [])
+    let state = std.mem.replace(mut b.state, State {})
+    if state.skip {
+        for i in 0..b.runs.len() { if b.runs[i].slide == b.slides.len() { b.runs[i].slide = SKIPPED } }
+    } else {
+        if state.background is .Some(image) {
+            // Right after the screen is cleared, so that it is behind everything else.
+            let with: Vec<Op> = []
+            for op in chunks[0].ops {
+                with.push(op.clone())
+                if op is .Clear { with.push(.Image(image)) }
+            }
+            chunks[0].ops = with
+        }
+        if state.no_footer { b.without_footer.push(b.slides.len()) }
+        let title = state.title ?? [Text.plain("<no title>")]
+        b.slides.push(Slide { title, chunks, footer: [], notes: state.notes.clone() })
+    }
+    b.start_slide()?
+}
+
+priv fn Builder.pause(mut b: Builder) {
+    b.state.ended_in_list = b.state.last is .List(_)
+    b.chunks.push(Chunk { ops: std.mem.replace(mut b.ops, []), turns: std.mem.replace(mut b.turns, []) })
+}
+
+// --- Front matter -------------------------------------------------------------------------------
+
+priv fn known_keys(t: Tree, known: [str], what: str) fails { DeckError } {
+    for key in t.keys() {
+        let found = false
+        for k in known { if k == key { found = true } }
+        if !found { fail whole("unknown field `${key}` in ${what}") }
+    }
+}
+
+priv fn string_field(t: Tree, key: str) -> Option<str> fails { DeckError } {
+    let value = t.get(key)
+    if value.is_empty() { return .None }
+    let .Some(text) = value.string() else { fail whole("`${key}` must be text. Put it in quotes") }
+    .Some(text)
+}
+
+priv fn flag_field(t: Tree, key: str, now: bool) -> bool fails { DeckError } {
+    let value = t.get(key)
+    if value.is_empty() { return now }
+    let .Some(on) = value.boolean() else { fail whole("`${key}` must be `true` or `false`") }
+    on
+}
+
+priv fn Builder.front_matter(mut b: Builder, text: str, setup: Setup) needs { Files } fails { DeckError } {
+    let tree = Tree.parse(text) catch { BadYaml { line, why } => fail DeckError { line: line + 1, column: 1, why } }
+    if !(tree is .Map(_) | .Empty) { fail whole("the front matter must have lines like `title: My talk`") }
+    if b.options.strict_front_matter_parsing {
+        known_keys(tree, ["title", "sub_title", "event", "location", "date", "author", "authors", "theme", "options"], "the front matter")?
+    }
+    let authors: Vec<str> = []
+    if tree.get("authors") is .List(names) {
+        for name in names {
+            let .Some(author) = name.string() else { fail whole("`authors` must be a list of names") }
+            authors.push(author)
+        }
+    }
+    b.about = About {
+        title: string_field(tree, "title")?,
+        sub_title: string_field(tree, "sub_title")?,
+        event: string_field(tree, "event")?,
+        location: string_field(tree, "location")?,
+        date: string_field(tree, "date")?,
+        author: string_field(tree, "author")?,
+        authors,
+    }
+    if b.about.author.is_some() && !b.about.authors.is_empty() { fail whole("cannot have both 'author' and 'authors'") }
+    b.options.read(tree.get("options"))?
+    b.read_theme(tree.get("theme"), setup)?
+    let a = b.about.clone()
+    let has_intro = a.title.is_some() || a.sub_title.is_some() || a.event.is_some() || a.location.is_some()
+        || a.date.is_some() || a.author.is_some() || !a.authors.is_empty()
+    if has_intro {
+        b.start_slide()?
+        b.intro(a)?
+    }
+}
+
+/// Reads the options that a deck or the settings can change.
+pub fn Options.read(mut now: Options, t: Tree) fails { DeckError } {
+    known_keys(t, [
+        "implicit_slide_ends", "command_prefix", "image_attributes_prefix", "incremental_lists", "incremental_tables",
+        "list_item_newlines", "end_slide_shorthand", "strict_front_matter_parsing", "auto_render_languages", "h1_slide_titles",
+        "cycle_presentation",
+    ], "`options`")?
+    let o = now.clone()
+    o.implicit_slide_ends = flag_field(t, "implicit_slide_ends", o.implicit_slide_ends)?
+    o.incremental_lists = flag_field(t, "incremental_lists", o.incremental_lists)?
+    o.incremental_tables = flag_field(t, "incremental_tables", o.incremental_tables)?
+    o.end_slide_shorthand = flag_field(t, "end_slide_shorthand", o.end_slide_shorthand)?
+    o.h1_slide_titles = flag_field(t, "h1_slide_titles", o.h1_slide_titles)?
+    o.cycle_presentation = flag_field(t, "cycle_presentation", o.cycle_presentation)?
+    if string_field(t, "command_prefix")? is .Some(prefix) { o.command_prefix = prefix.clone() }
+    if string_field(t, "image_attributes_prefix")? is .Some(prefix) { o.image_attribute_prefix = prefix.clone() }
+    let lines = t.get("list_item_newlines")
+    if !lines.is_empty() {
+        let count = lines.number() ?? 0
+        if count == 0 || count > 255 { fail whole("`list_item_newlines` must be a number from 1 to 255") }
+        o.list_item_newlines = count
+    }
+    if t.get("auto_render_languages") is .List(names) { o.auto_render_languages = names.map { n => n.text() ?? "" } }
+    now = o
+}
+
+/// Looks a theme up by name, first among the ones that come with Bloodpoint.
+priv fn find_theme(name: str, setup: Setup) -> Option<Tree> {
+    if builtin_theme(name) is .Some(text) {
+        return .Some(Tree.parse(text) catch { BadYaml { .. } => return .None })
+    }
+    for (known, tree) in setup.themes { if known == name { return .Some(tree.clone()) } }
+    .None
+}
+
+priv fn Builder.read_theme(mut b: Builder, t: Tree, setup: Setup) needs { Files } fails { DeckError } {
+    known_keys(t, ["name", "path", "override"], "`theme`")?
+    let name = string_field(t, "name")?
+    let path = string_field(t, "path")?
+    if name.is_some() && path.is_some() { fail whole("cannot set both 'theme.path' and 'theme.name'") }
+    let tree = setup.theme.clone()
+    if !setup.force_theme {
+        if name is .Some(wanted) {
+            let .Some(found) = find_theme(wanted, setup) else { fail whole("theme '${wanted}' does not exist") }
+            tree = found
+        }
+        if path is .Some(file) {
+            let full = join(folder(b.open[0]), file)
+            let bytes = Files.read(full) catch { MissingFile { .. } => fail whole("could not read theme ${full}") }
+            b.files.push(full.clone())
+            tree = Tree.parse(std.text.from_utf8_lossy(bytes)) catch {
+                BadYaml { line, why } => fail DeckError { line, column: 1, why, file: full }
+            }
+            if tree.get("extends").text() is .Some(base) {
+                let .Some(found) = find_theme(base, setup) else { fail whole("extended theme '${base}' does not exist") }
+                tree = tree.over(found)
+            }
+        }
+    }
+    let changes = t.get("override")
+    if !changes.get("extends").is_empty() { fail whole("theme overrides can't use 'extends'") }
+    tree = changes.over(tree)
+    b.theme = Theme.read(tree, b.options.font_size_supported) catch { ThemeError { why } => fail whole(why) }
+}
+
+/// The slide with the title and author that comes before the first one in the deck.
+priv fn Builder.intro(mut b: Builder, a: About) needs { Files } fails { DeckError } {
+    if !b.theme.intro_footer { b.state.no_footer = true }
+    b.ops.push(.ToMiddle)
+    if a.title is .Some(title) { b.intro_lines(title, "title", b.theme.talk_title.style, .TalkTitle)? }
+    if a.sub_title is .Some(title) { b.intro_lines(title, "sub_title", b.theme.talk_subtitle.style, .TalkSubtitle)? }
+    if a.event.is_some() || a.location.is_some() || a.date.is_some() {
+        b.breaks(2)
+        let details = [
+            (a.event.clone(), b.theme.talk_event.style, Role.TalkEvent),
+            (a.location.clone(), b.theme.talk_location.style, Role.TalkLocation),
+            (a.date.clone(), b.theme.talk_date.style, Role.TalkDate),
+        ]
+        for (text, style, role) in details {
+            if text is .Some(shown) {
+                b.text([Text { text: shown.clone(), style }], role)
+                b.breaks(1)
+            }
+        }
+    }
+    let names = a.authors.clone()
+    if a.author is .Some(name) { names = [name.clone()] }
+    if !names.is_empty() {
+        if b.theme.author_below_title { b.breaks(3) } else { b.ops.push(.ToBottomRow(names.len() - 1)) }
+        for name in names {
+            b.text([Text { text: name.clone(), style: b.theme.talk_author.style }], .TalkAuthor)
+            b.breaks(1)
+        }
+    }
+    b.state.title = .Some([Text.plain("[Introduction]")])
+    b.end_slide()?
+}
+
+priv fn Builder.intro_lines(mut b: Builder, text: str, name: str, style: Style, role: Role) fails { DeckError } {
+    for line in text.lines() {
+        let .Some(raw) = read_line(line) else { fail whole("`${name}` must be simple text") }
+        let resolved = b.resolve(raw, Position { line: 1, column: 1 })?
+        styled(mut resolved, style)
+        b.text(resolved, role)
+        b.breaks(1)
+    }
+}
+
+// --- Elements -----------------------------------------------------------------------------------
+
+priv fn Builder.element(mut b: Builder, placed: Placed) needs { Files } fails { DeckError } {
+    b.state.tight = false
+    if b.options.render_speaker_notes_only { b.note_element(placed)? } else { b.slide_element(placed)? }
+    if !b.state.tight { b.breaks(1) }
+}
+
+priv fn Builder.note_element(mut b: Builder, placed: Placed) needs { Files } fails { DeckError } {
+    match placed.element {
+        .Comment(text) => b.comment(text, placed.at)?,
+        .Title(lines) => b.title(lines, placed.at)?,
+        .Rule => { if b.options.end_slide_shorthand { b.end_slide()? } }
+        _ => {}
+    }
+    b.state.last = .Other
+    b.state.tight = true
+}
+
+priv fn Builder.slide_element(mut b: Builder, placed: Placed) needs { Files } fails { DeckError } {
+    let at = placed.at
+    match placed.element {
+        .FrontMatter(_) => { b.state.tight = true }
+        .Title(lines) => b.title(lines, at)?,
+        .Heading { level, text } => b.heading(level, text, at)?,
+        .Paragraph(lines) => {
+            for line in lines {
+                b.text(b.resolve(line, at)?, .Body)
+                b.breaks(b.font_size())
+            }
+        }
+        .Image { path, title } => b.image(path, title, at)?,
+        .List(items) => b.list(items, at)?,
+        .Code { info, code } => b.code(info, code, at)?,
+        .Table(table) => b.table(table, at)?,
+        .Rule => {
+            if b.options.end_slide_shorthand {
+                b.end_slide()?
+                b.state.tight = true
+            } else {
+                b.ops.push(.Rule { width: .None, heading: [], size: b.font_size().to_u8() })
+                b.breaks(1)
+            }
+        }
+        .Comment(text) => b.comment(text, at)?,
+        .Quote(lines) => {
+            let look = b.theme.quote.clone()
+            b.quoted(lines, look.prefix, look.style, b.theme.quote_prefix, b.theme.alignment(.Quote), at)?
+        }
+        .Alert { kind, title, lines } => b.alert(kind, title, lines, at)?,
+        .Footnote(line) => b.text(b.resolve(line, at)?, .Body),
+    }
+    if !(placed.element is .List(_) | .Comment(_)) { b.state.last = .Other }
+    if b.state.must_enter_column && b.ops.len() > 0 {
+        let last: view Op = b.ops[b.ops.len() - 1]
+        if !(last is .Columns(_, _, _)) {
+            b.state.must_enter_column = false
+            if !(last is .Column(_) | .EndColumns) {
+                fail b.wrong(b.state.columns_at, "need to enter a layout column explicitly using the `column` command")
+            }
+        }
+    }
+}
+
+priv fn Builder.title(mut b: Builder, lines: [Vec<RawText>], at: Position) needs { Files } fails { DeckError } {
+    if b.options.implicit_slide_ends && !(b.state.last is .Nothing) { b.end_slide()? }
+    let look = b.theme.slide_title.clone()
+    b.breaks(b.theme.title_padding_top)
+    for i in 0..lines.len() {
+        let line = b.resolve(lines[i], at)?
+        if b.state.title.is_none() { b.state.title = .Some(line.clone()) }
+        if i == 0 && !look.prefix.is_empty() { line = prefixed(look.prefix, line) }
+        if b.state.font_size is .Some(size) { look.style.size = size.to_u8() }
+        styled(mut line, look.style)
+        b.text(line, .SlideTitle)
+        b.breaks(1)
+    }
+    b.breaks(b.theme.title_padding_bottom)
+    if b.theme.title_separator {
+        b.ops.push(.Rule { width: .None, heading: [], size: look.style.size })
+        b.breaks(1)
+    }
+    b.breaks(1)
+    b.state.tight = true
+}
+
+priv fn prefixed(prefix: str, line: [Text]) -> Vec<Text> {
+    let out: Vec<Text> = [Text.plain("${prefix} ")]
+    for piece in line { out.push(piece.clone()) }
+    out
+}
+
+priv fn Builder.heading(mut b: Builder, level: u64, text: Vec<RawText>, at: Position) needs { Files } fails { DeckError } {
+    if level == 1 && b.options.h1_slide_titles && (b.state.title.is_none() || b.options.implicit_slide_ends) {
+        b.title([text.clone()], at)?
+        return
+    }
+    let look = b.theme.headings[level - 1].clone()
+    let line = b.resolve(text, at)?
+    if !look.prefix.is_empty() { line = prefixed(look.prefix, line) }
+    styled(mut line, look.style)
+    b.text(line, .Heading(level))
+    b.breaks(1)
+}
+
+// --- Lists --------------------------------------------------------------------------------------
+
+priv fn Builder.item_prefix(b: Builder, item: ListItem) -> Text {
+    let size = b.font_size()
+    let indent = if item.depth == 0 { (3 + size - 1) / size } else if size == 1 { 3 } else { 2 }
+    let prefix = spaces((item.depth + 1) * indent)
+    prefix.push(match item.marker {
+        .Bullet => if item.depth == 0 { "•  " } else if item.depth == 1 { "◦  " } else { "▪  " },
+        .Paren(n) => "${n}) ",
+        .Period(n) => "${n}. ",
+    })
+    Text { text: prefix, style: Style { size: size.to_u8() } }
+}
+
+priv fn Builder.list(mut b: Builder, items: [ListItem], at: Position) fails { DeckError } {
+    // A list that continues after a pause isn't separated from the part before it.
+    let last = b.chunks.len()
+    if last > 0 && b.state.ended_in_list && b.ops.is_empty() {
+        let ops = b.chunks[last - 1].ops.clone()
+        if ops.len() > 0 && ops[ops.len() - 1] is .Break {
+            ops.truncate(ops.len() - 1)
+            b.chunks[last - 1].ops = ops
+        }
+    }
+    let index: u64 = 0
+    if b.state.last is .List(shown) && b.ops.is_empty() { index = shown + 1 }
+    let width: u64 = 0
+    for item in items {
+        width = std.num.max(width, b.item_prefix(item).width() + line_width(item.text))
+    }
+    width *= b.font_size()
+    let incremental = b.state.incremental_lists ?? b.options.incremental_lists
+    if incremental && b.options.pause_before_incremental_lists { b.pause() }
+    for i in 0..items.len() {
+        if i > 0 && incremental { b.pause() }
+        b.item(items[i], width, at)?
+        if items[i].depth == 0 {
+            b.state.last = .List(index)
+            index += 1
+        }
+    }
+    if incremental && b.options.pause_after_incremental_lists { b.pause() }
+}
+
+priv fn Builder.item(mut b: Builder, item: ListItem, width: u64, at: Position) fails { DeckError } {
+    let line = b.resolve(item.text, at)?
+    for i in 0..line.len() {
+        let piece = line[i].clone()
+        b.themed(mut piece)
+        piece.style.size = b.font_size().to_u8()
+        line[i] = piece
+    }
+    b.ops.push(.Block(BlockLine {
+        prefix: b.item_prefix(item),
+        line: Line.new(line),
+        block_width: width,
+        align: b.state.align ?? b.theme.alignment(.Body),
+    }))
+    b.breaks(b.state.list_item_lines ?? b.options.list_item_newlines)
+}
+
+// --- Tables -------------------------------------------------------------------------------------
+
+priv fn Builder.table(mut b: Builder, table: Table, at: Position) fails { DeckError } {
+    let widths: Vec<u64> = []
+    for i in 0..table.header.len() {
+        let width = line_width(table.header[i])
+        for row in table.rows { width = std.num.max(width, line_width(row[i])) }
+        widths.push(width)
+    }
+    let centered: Vec<ColumnAlign> = Vec.filled(widths.len(), ColumnAlign.Center)
+    let header = b.table_row(table.header, centered, widths, at)?
+    let incremental = b.state.incremental_tables ?? b.options.incremental_tables
+    if incremental && b.options.pause_before_incremental_tables { b.pause() }
+    b.text(header, .Table)
+    b.breaks(1)
+    let rule = ""
+    for i in 0..widths.len() {
+        if i > 0 { rule.push("┼") }
+        // One extra on each side of a separator.
+        let margin: u64 = if i > 0 && i < widths.len() - 1 { 2 } else { 1 }
+        rule.push(repeated("─", widths[i] + margin))
+    }
+    b.text([Text.plain(rule)], .Table)
+    b.breaks(1)
+    for row in table.rows {
+        if incremental { b.pause() }
+        b.text(b.table_row(row, table.align, widths, at)?, .Table)
+        b.breaks(1)
+    }
+    if incremental && b.options.pause_after_incremental_tables { b.pause() }
+}
+
+priv fn Builder.table_row(
+    b: Builder,
+    cells: [Vec<RawText>],
+    align: [ColumnAlign],
+    widths: [u64],
+    at: Position,
+) -> Vec<Text> fails { DeckError } {
+    let out: Vec<Text> = []
+    for i in 0..cells.len() {
+        if i > 0 { out.push(Text.plain(" │ ")) }
+        let spare = widths[i] - line_width(cells[i])
+        let (before, after) = match align[i] {
+            .Left => (0u64, spare),
+            .Center => (spare - spare / 2, spare / 2),
+            .Right => (spare, 0u64),
+        }
+        if before > 0 { out.push(Text.plain(spaces(before))) }
+        for piece in b.resolve(cells[i], at)? { out.push(piece.clone()) }
+        if after > 0 { out.push(Text.plain(spaces(after))) }
+    }
+    out
+}
+
+// --- Quotes -------------------------------------------------------------------------------------
+
+priv fn Builder.quoted(
+    mut b: Builder,
+    lines: [Vec<RawText>],
+    prefix: str,
+    base: Style,
+    prefix_style: Style,
+    align: Alignment,
+    at: Position,
+) fails { DeckError } {
+    let resolved: Vec<Vec<Text>> = []
+    for line in lines { resolved.push(b.resolve(line, at)?) }
+    b.quoted_lines(resolved, prefix, base, prefix_style, align)
+}
+
+priv fn Builder.quoted_lines(
+    mut b: Builder,
+    lines: [Vec<Text>],
+    prefix: str,
+    base: Style,
+    prefix_style: Style,
+    align: Alignment,
+) {
+    let size = b.font_size().to_u8()
+    let width: u64 = 0
+    for line in lines {
+        let used = std.text.str_width(prefix)
+        for piece in line { used += std.text.str_width(piece.text) }
+        width = std.num.max(width, used)
+    }
+    let bar = prefix_style
+    bar.size = size
+    for line in lines {
+        let shown: Vec<Text> = []
+        for part in line {
+            let piece = part.clone()
+            if piece.style.fg.is_none() && piece.style.bg.is_none() {
+                piece.style.fg = base.fg
+                piece.style.bg = base.bg
+                b.themed(mut piece)
+            }
+            piece.style.size = size
+            shown.push(piece)
+        }
+        b.ops.push(.Block(BlockLine {
+            prefix: Text { text: prefix.clone(), style: bar },
+            repeat_prefix: true,
+            line: Line.new(shown),
+            block_width: width,
+            block_color: base.bg,
+            align,
+        }))
+        b.breaks(1)
+    }
+    b.ops.push(.Colors { fg: b.theme.base.fg, bg: b.theme.base.bg })
+}
+
+priv fn Builder.alert(
+    mut b: Builder,
+    kind: AlertKind,
+    title: Option<str>,
+    lines: [Vec<RawText>],
+    at: Position,
+) fails { DeckError } {
+    let index: u64 = match kind { .Note => 0, .Tip => 1, .Important => 2, .Warning => 3, .Caution => 4 }
+    let look = b.theme.alerts[index].clone()
+    let shown: Vec<Vec<Text>> = [
+        [Text { text: "${look.icon} ${title ?? look.title}", style: look.style }],
+        [Text.plain("")],
+    ]
+    for line in lines { shown.push(b.resolve(line, at)?) }
+    b.quoted_lines(shown, b.theme.alert.prefix, b.theme.alert.style, look.style, b.theme.alert.align ?? LEFT)
+}
+
+// --- Images and files ---------------------------------------------------------------------------
+
+/// The folder a file is in, or an empty string.
+pub fn folder(path: str) -> str {
+    let at = path.len()
+    while at > 0 {
+        at -= 1
+        if path.byte(at) == '/' { return path[0..std.num.max(at, 1)].clone() }
+    }
+    ""
+}
+
+pub fn join(folder: str, path: str) -> str {
+    if path.starts_with("/") || folder.is_empty() { return path.clone() }
+    if folder.ends_with("/") { "${folder}${path}" } else { "${folder}/${path}" }
+}
+
+/// Loads an image next to the file that mentions it, and returns its index.
+priv fn Builder.load_image(mut b: Builder, path: str, at: Position) -> u64 needs { Files } fails { DeckError } {
+    let full = join(folder(b.open[b.open.len() - 1]), path)
+    for i in 0..b.images.len() { if b.images[i].path == full { return i } }
+    let bytes = Files.read(full) catch { MissingFile { .. } => fail b.wrong(at, "could not load image '${path}': no such file") }
+    b.files.push(full.clone())
+    if bloodpoint.diagram.is_svg(bytes) {
+        let picture = bloodpoint.diagram.svg_picture(bytes) catch {
+            bloodpoint.diagram.CantDraw { why, .. } => fail b.wrong(at, "could not draw '${path}': ${why}")
+        }
+        return b.add_picture(full, picture)
+    }
+    let header = image.inspect(bytes, image.Caps.default()) catch {
+        e => fail b.wrong(at, "could not load image '${path}': ${e}")
+    }
+    b.images.push(LoadedImage { path: full, bytes, info: ImageInfo { width: header.w.to_u64(), height: header.h.to_u64() } })
+    b.images.len() - 1
+}
+
+priv fn Builder.add_picture(mut b: Builder, path: str, move picture: bloodpoint.diagram.Picture) -> u64 {
+    let bloodpoint.diagram.Picture { png, width, height, shapes } = picture
+    b.images.push(LoadedImage { path: path.clone(), bytes: png, info: ImageInfo { width, height }, shapes })
+    b.images.len() - 1
+}
+
+/// Colors for a diagram that fit the rest of the talk.
+priv fn Theme.ink(t: Theme) -> bloodpoint.diagram.Ink {
+    let text = (t.base.fg ?? .Rgb { r: 221, g: 221, b: 221 }).rgb()
+    // Without a background of its own, the talk is on what the terminal has. Light text says it is dark.
+    let light_text = text.0.to_u64() + text.1.to_u64() + text.2.to_u64() > 384
+    let behind = if t.base.bg is .Some(bg) { bg.rgb() } else if light_text { (17u8, 17u8, 17u8) } else { (250u8, 250u8, 250u8) }
+    let accent = if t.slide_title.style.fg is .Some(fg) { fg.rgb() } else { text }
+    bloodpoint.diagram.Ink {
+        text: mixed(text, text, 0), line: mixed(behind, text, 65), fill: mixed(behind, accent, 16),
+        border: mixed(behind, accent, 85), background: mixed(behind, behind, 0),
+    }
+}
+
+/// `percent` of the second color in the first, as 0xRRGGBB.
+priv fn mixed(a: (u8, u8, u8), b: (u8, u8, u8), percent: u32) -> u32 {
+    part(a.0, b.0, percent) * 65536 + part(a.1, b.1, percent) * 256 + part(a.2, b.2, percent)
+}
+
+priv fn part(a: u8, b: u8, percent: u32) -> u32 { (a.to_u32() * (100 - percent) + b.to_u32() * percent) / 100 }
+
+/// Shows a diagram instead of its source.
+priv fn Builder.diagram(mut b: Builder, info: CodeInfo, code: str, at: Position) fails { DeckError } {
+    if canonical(info.language) != "mermaid" { fail b.wrong(at, "${info.language} can't be drawn yet. Only mermaid can be used with +render") }
+    let picture = bloodpoint.diagram.mermaid_picture(code, b.theme.ink()) catch { bloodpoint.diagram.CantDraw { why, line } => {
+        fail b.wrong(Position { line: at.line + line, column: 1 }, "this diagram can't be drawn: ${why}")
+    } }
+    let index = b.add_picture("", picture)
+    let size = if info.width is .Some(percent) { ImageSize.Width(percent) } else { ImageSize.Natural }
+    b.ops.push(.Image(ImageOp { image: index, size, z_index: 0 - 2 }))
+}
+
+priv fn Builder.image(mut b: Builder, path: str, title: str, at: Position) needs { Files } fails { DeckError } {
+    let index = b.load_image(path, at)?
+    let size = ImageSize.Natural
+    let prefix = b.options.image_attribute_prefix.clone()
+    for part in title.split(",") {
+        if !part.starts_with(prefix) || part.len() == prefix.len() && prefix.is_empty() { continue }
+        let attribute = part[prefix.len()..].clone()
+        let colon = attribute.find(":") catch { std.NotFound { .. } => fail b.wrong(at, "no attribute given") }
+        let name = attribute[0..colon].clone()
+        if name != "width" && name != "w" { fail b.wrong(at, "unknown attribute: '${name}'") }
+        let .Some(percent) = percentage(attribute[colon + 1..].clone()) else {
+            fail b.wrong(at, "invalid width: value must be a percentage between 1% and 100%")
+        }
+        size = .Width(percent)
+    }
+    b.ops.push(.Image(ImageOp { image: index, size, z_index: 0 - 2 }))
+}
+
+pub fn percentage(text: str) -> Option<u64> {
+    if !text.ends_with("%") { return .None }
+    let n = std.num.parse_u64(text[0..text.len() - 1]) catch { std.Malformed { .. } | std.Overflow => return .None }
+    if n >= 1 && n <= 100 { .Some(n) } else { .None }
+}
+
+priv fn Builder.background(mut b: Builder, background: Background, at: Position) -> ImageOp needs { Files } fails { DeckError } {
+    let size = match background.fit { .Cover => ImageSize.Cover, .Contain => ImageSize.Contain, .Stretch => ImageSize.Stretch }
+    ImageOp {
+        image: b.load_image(background.path, at)?,
+        size,
+        spot: .Cursor,
+        z_index: 0 - 3,
+        behind: true,
+        opacity: background.opacity,
+    }
+}
+
+// --- Commands -----------------------------------------------------------------------------------
+
+/// Comments that aren't meant for us, such as notes to self or editor settings.
+priv fn Builder.is_ordinary_comment(b: Builder, text: str) -> bool {
+    if text.contains("\n") || !text.starts_with(b.options.command_prefix) { return true }
+    text.starts_with("vim:") || text == "{{{" || text == "}}}" || text.starts_with("//")
+}
+
+priv fn Builder.comment(mut b: Builder, written: str, at: Position) needs { Files } fails { DeckError } {
+    let text = written.trim()
+    let prefix = b.options.command_prefix.clone()
+    let command_text = text.clone()
+    while !prefix.is_empty() && command_text.starts_with(prefix) { command_text = command_text[prefix.len()..].clone() }
+    let command = SlideCommand.parse(command_text) catch { BadYaml { why, .. } => {
+        if b.is_ordinary_comment(text) {
+            b.state.tight = true
+            return
+        }
+        fail b.wrong(at, why)
+    } }
+    if b.options.render_speaker_notes_only { b.note_command(command, at)? } else { b.run(command, at)? }
+}
+
+priv fn Builder.note_command(mut b: Builder, command: SlideCommand, at: Position) needs { Files } fails { DeckError } {
+    match command {
+        .Note(note) => {
+            for line in note.lines() {
+                if !line.is_empty() { b.text([Text.plain(line)], .Body) }
+                b.breaks(1)
+            }
+            b.breaks(1)
+        }
+        .EndSlide => b.end_slide()?,
+        .Pause => b.pause(),
+        .SkipSlide => { b.state.skip = true }
+        .Include(path) => b.include(path, at)?,
+        _ => {}
+    }
+}
+
+priv fn Builder.run(mut b: Builder, command: SlideCommand, at: Position) needs { Files } fails { DeckError } {
+    match command {
+        .Pause => b.pause(),
+        .EndSlide => b.end_slide()?,
+        .NewLines(count) => b.breaks(std.num.min(count, 10_000) * b.font_size()),
+        .ToMiddle => b.ops.push(.ToMiddle),
+        .Background(background) => {
+            let op = b.background(background, at)?
+            b.state.background = .Some(op)
+        }
+        .Columns(widths) => {
+            if widths.is_empty() { fail b.wrong(at, "invalid layout: need at least one column") }
+            if widths.contains(0) { fail b.wrong(at, "invalid layout: can't have zero sized columns") }
+            b.state.columns_at = at
+            b.state.columns = .Ready { count: widths.len() }
+            b.state.must_enter_column = true
+            let grid: Option<Style> = if b.options.layout_grid { .Some(b.theme.grid) } else { .None }
+            b.ops.push(.Columns(widths.clone(), b.theme.column_margin, grid))
+        }
+        .ResetLayout => {
+            b.state.columns = .None
+            b.ops.push(.EndColumns)
+        }
+        .Column(column) => {
+            let count = match b.state.columns {
+                .None => fail b.wrong(at, "no layout defined"),
+                .Ready { count: n } => n,
+                .Inside { column: now, count: n } => {
+                    if now == column { fail b.wrong(at, "already in column") }
+                    n
+                }
+            }
+            if column >= count { fail b.wrong(at, "column index too large") }
+            b.state.columns = .Inside { column, count }
+            b.ops.push(.Column(column))
+        }
+        .IncrementalLists(on) => { b.state.incremental_lists = .Some(on) }
+        .IncrementalTables(on) => { b.state.incremental_tables = .Some(on) }
+        .NoFooter => { b.state.no_footer = true }
+        .Note(note) => b.state.notes.push(note.clone()),
+        .Comment => {}
+        .FontSize(size) => {
+            if size == 0 || size > 7 { fail b.wrong(at, "font size must be >= 1 and <= 7") }
+            b.state.font_size = .Some(size)
+        }
+        .Align(align) => { b.state.align = .Some(align) }
+        .SkipSlide => { b.state.skip = true }
+        .ListItemLines(count) => { b.state.list_item_lines = .Some(count) }
+        .Include(path) => b.include(path, at)?,
+        .Output(name) => {
+            b.output(name, at)?
+            return
+        }
+    }
+    b.state.tight = true
+}
+
+/// Adds the elements of another file, as if they were written here.
+priv fn Builder.include(mut b: Builder, path: str, at: Position) needs { Files } fails { DeckError } {
+    let full = join(folder(b.open[b.open.len() - 1]), path)
+    let bytes = Files.read(full) catch { MissingFile { .. } => fail b.wrong(at, "cannot include markdown file at ${path}: no such file") }
+    if b.open.contains(full) { fail b.wrong(at, "cannot include markdown file at ${path}: it is already being included") }
+    let elements = read_markdown(std.text.from_utf8_lossy(bytes)) catch {
+        DeckError { line, column, why, .. } => fail DeckError { line, column, why, file: full }
+    }
+    b.files.push(full.clone())
+    b.open.push(full)
+    for e in elements {
+        if e.element is .FrontMatter(_) { fail b.wrong(e.at, "included files can't have front matter") }
+        b.element(e)?
+    }
+    let _ = b.open.pop() ?? ""
+    b.state.tight = true
+}
+
+// --- Footer -------------------------------------------------------------------------------------
+
+priv fn Builder.footer(mut b: Builder, slide: u64, slides: u64) -> Vec<Op> needs { Files } fails { DeckError } {
+    let out: Vec<Op> = [.EndColumns, .EndArea]
+    match b.theme.footer.clone() {
+        .Template { left, center, right, style, height } => {
+            out.push(.Footer {
+                left: b.footer_part(left, style, slide, slides)?,
+                center: b.footer_part(center, style, slide, slides)?,
+                right: b.footer_part(right, style, slide, slides)?,
+                height,
+            })
+        }
+        .Progress { character, style } => out.push(.Progress { character, style, slide, slides }),
+        .None => {}
+    }
+    out
+}
+
+priv fn Builder.footer_part(
+    mut b: Builder,
+    part: Option<FooterPart>,
+    style: Style,
+    slide: u64,
+    slides: u64,
+) -> Option<FooterContent> needs { Files } fails { DeckError } {
+    let start = Position { line: 1, column: 1 }
+    match part {
+        .None => .None,
+        .Some(.Image(path)) => .Some(.Image(b.load_image(path, start)?)),
+        .Some(.Template(template)) => {
+            let text = b.fill_in(template, slide, slides)?
+            if text.lines().len() != 1 { fail whole("footer cannot contain multiple lines") }
+            let .Some(raw) = read_line(text) else { fail whole("footer must be simple text") }
+            let line = b.resolve(raw, start)?
+            // Markdown drops spaces at the ends.
+            let before = text.len() - text.trim_start().len()
+            let after = text.trim_start().len() - text.trim().len()
+            let full: Vec<Text> = if before > 0 { [Text.plain(spaces(before))] } else { [] }
+            for piece in line { full.push(piece.clone()) }
+            if after > 0 { full.push(Text.plain(spaces(after))) }
+            styled(mut full, style)
+            .Some(.Text(Line.new(full)))
+        }
+    }
+}
+
+/// The detail with this name, for footers.
+priv fn About.detail(a: About, name: str) -> Option<str> fails { DeckError } {
+    match name {
+        "author" => a.author.clone(),
+        "title" => a.title.clone(),
+        "sub_title" => a.sub_title.clone(),
+        "event" => a.event.clone(),
+        "location" => a.location.clone(),
+        "date" => a.date.clone(),
+        _ => fail whole("footer has an unsupported variable: '${name}'"),
+    }
+}
+
+/// Replaces `{title}` and the like. `{{` and `}}` are plain braces.
+priv fn Builder.fill_in(b: Builder, template: str, slide: u64, slides: u64) -> str fails { DeckError } {
+    let out = ""
+    let at: u64 = 0
+    while at < template.len() {
+        let rest = template[at..].clone()
+        if rest.starts_with("{{") || rest.starts_with("}}") {
+            out.push(rest[0..1])
+            at += 2
+        } else if rest.starts_with("{") {
+            let end = rest.find("}") catch { std.NotFound { .. } => fail whole("footer has a '{' without a '}'") }
+            let name = rest[1..end].clone()
+            let value: Option<str> = match name {
+                "current_slide" => .Some("${slide}"),
+                "total_slides" => .Some("${slides}"),
+                other => b.about.detail(other)?,
+            }
+            let .Some(text) = value else { fail whole("footer variable '${name}' not set") }
+            out.push(text)
+            at += end + 1
+        } else if rest.starts_with("}") {
+            fail whole("footer has a '}' without a '{'")
+        } else {
+            let len = std.text.decode_char(rest, 0).len
+            out.push(rest[0..len])
+            at += len
+        }
+    }
+    out
+}
+
+// --- Code ---------------------------------------------------------------------------------------
+
+priv fn Builder.code(mut b: Builder, written: str, text: str, at: Position) needs { Files } fails { DeckError } {
+    let info = CodeInfo.parse(written) catch { BadCodeInfo { why } => fail b.wrong(at, why) }
+    let code = text.clone()
+    if canonical(info.language) == "file" { code = b.code_from_file(mut info, text, at)? }
+    if b.theme.code_line_numbers { info.line_numbers = true }
+    for language in b.options.auto_render_languages {
+        if canonical(language) == canonical(info.language) { info.render = true }
+    }
+    if info.id.is_some() && info.run != .Some(.Output) {
+        fail b.wrong(at, "snippet identifiers can only be used in +exec blocks")
+    }
+    if info.validate is .Some(choice) {
+        if b.options.validate_snippets {
+            let spec: Option<str> = if choice.is_empty() { info.executor.clone() } else { .Some(choice.clone()) }
+            let _ = b.start_run(.Validate, info, code, spec, at)?
+        }
+    }
+    if info.render { return b.diagram(info, code, at)? }
+    let .Some(kind) = info.run else {
+        let _ = b.code_lines(info, code)?
+        return
+    }
+    let allowed = match kind {
+        .Image | .Replace => b.options.enable_snippet_execution_replace,
+        _ => b.options.enable_snippet_execution,
+    }
+    if !allowed {
+        let _ = b.code_lines(info, code)?
+        b.refuse(kind, info, code, at)
+        return
+    }
+    let size = b.font_size().to_u8()
+    match kind {
+        .Image => {
+            let run = b.start_run(kind, info, code, info.executor, at)?
+            b.ops.push(.RunImage(run))
+        }
+        .Replace => {
+            let run = b.start_run(kind, info, code, info.executor, at)?
+            let align = b.theme.code_align
+            if info.no_background && align is .Center { .. } { align = .Center { minimum_margin: .Fixed(0), minimum_size: 0 } }
+            b.show_run(run, info, 0, align)
+        }
+        .Handover => {
+            let width = b.code_lines(info, code)?
+            let run = b.start_run(kind, info, code, info.executor, at)?
+            b.ops.push(.Status { run, width: .Some(std.num.max(b.theme.code_align.widen(width), NARROWEST_RULE)), size })
+            b.ops.push(.Failure(run))
+        }
+        _ => {
+            let width = b.code_lines(info, code)?
+            let run = b.start_run(kind, info, code, info.executor, at)?
+            let align = b.theme.code_align
+            let rule: Option<u64> = if align is .Center { .. } {
+                .Some(std.num.max(align.widen(width), NARROWEST_RULE * size.to_u64()))
+            } else {
+                .None
+            }
+            b.ops.push(.Status { run, width: rule, size })
+            if info.id is .Some(name) {
+                for (known, _, _) in b.named { if known == name { fail b.wrong(at, "snippet id '${name}' already exists") } }
+                b.named.push((name.clone(), run, info.clone()))
+            } else {
+                b.breaks(1)
+                b.show_run(run, info, width, align)
+            }
+        }
+    }
+}
+
+/// The line with a run's status is at least this wide.
+priv const NARROWEST_RULE: u64 = 32
+
+/// Shows the output of a run that was given a name.
+priv fn Builder.output(mut b: Builder, name: str, at: Position) fails { DeckError } {
+    let found: Option<(u64, CodeInfo)> = .None
+    for (known, run, info) in b.named { if known == name { found = .Some((run, info.clone())) } }
+    let .Some((run, info)) = found else { fail b.wrong(at, "undefined snippet id: '${name}'") }
+    b.show_run(run, info, 0, b.theme.code_align)
+}
+
+priv fn Builder.show_run(mut b: Builder, run: u64, info: CodeInfo, width: u64, align: Alignment) {
+    let size = b.font_size().to_u8()
+    if info.pty.is_some() {
+        b.ops.push(.Terminal { run, size })
+        return
+    }
+    let style = b.theme.output
+    let padding = b.theme.output_padding
+    if info.no_background {
+        style.bg = .None
+        padding = Padding { horizontal: 0, vertical: 0 }
+    }
+    b.ops.push(.Output { run, width: align.widen(width), align, style, padding, size })
+}
+
+priv fn Builder.refuse(mut b: Builder, kind: RunKind, info: CodeInfo, code: str, at: Position) {
+    let (name, flag) = match kind {
+        .Image => ("+image", "-X"),
+        .Replace => ("+exec_replace", "-X"),
+        _ => if info.automatic { ("+exec_replace", "-X") } else { ("+exec", "-x") },
+    }
+    let run = Run {
+        kind: .Disabled,
+        executor: Executor {},
+        code: code.clone(),
+        automatic: flag == "-X",
+        slide: b.slides.len(),
+        chunk: b.chunks.len(),
+        line: at.line,
+    }
+    let text = "snippet ${name} is disabled, run with ${flag} to enable"
+    let line = Line.new([Text { text, style: b.theme.output_failure }])
+    b.ops.push(.Refusal { run: b.runs.len(), line, align: b.theme.code_align })
+    b.runs.push(run)
+}
+
+priv fn Builder.start_run(
+    mut b: Builder,
+    kind: RunKind,
+    info: CodeInfo,
+    code: str,
+    choice: Option<str>,
+    at: Position,
+) -> u64 needs { Files } fails { DeckError } {
+    let executor = Executor.find(b.executors, info.language, choice) catch { ThemeError { why } => fail b.wrong(at, why) }
+    let env: Vec<(str, str)> = []
+    if info.env is .Some(path) { env = b.variables(path, at)? }
+    let full = ""
+    let hidden = hidden_prefix(b.executors, info.language)
+    for line in code.lines() {
+        let shown = line.clone()
+        if hidden is .Some(prefix) { if line.starts_with(prefix) { shown = line[prefix.len()..].clone() } }
+        full.push(shown)
+        full.push("\n")
+    }
+    let automatic = info.automatic || kind == .Image || kind == .Validate
+    if kind == .Replace { automatic = !(info.pty ?? Pty {}).standby }
+    b.runs.push(Run {
+        kind,
+        executor,
+        code: full,
+        env,
+        automatic,
+        pty: info.pty,
+        should_fail: info.should_fail,
+        slide: b.slides.len(),
+        chunk: b.chunks.len(),
+        line: at.line,
+    })
+    b.runs.len() - 1
+}
+
+/// Reads `NAME=value` lines.
+priv fn Builder.variables(mut b: Builder, path: str, at: Position) -> Vec<(str, str)> needs { Files } fails { DeckError } {
+    let out: Vec<(str, str)> = []
+    for line in b.text_file(path, at)?.lines() {
+        if line.starts_with("#") || line.trim().is_empty() { continue }
+        let .Some(pair) = split_once(line.trim(), "=") else { fail b.wrong(at, "invalid env file ${path}: expected NAME=value") }
+        out.push(pair)
+    }
+    out
+}
+
+priv fn Builder.text_file(mut b: Builder, path: str, at: Position) -> str needs { Files } fails { DeckError } {
+    let full = join(folder(b.open[b.open.len() - 1]), path)
+    let bytes = Files.read(full) catch { MissingFile { .. } => fail b.wrong(at, "failed to load ${path}: no such file") }
+    b.files.push(full)
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Reads the code for a `file` block, which has a path and a language instead of code.
+priv fn Builder.code_from_file(mut b: Builder, mut info: CodeInfo, text: str, at: Position) -> str needs { Files } fails { DeckError } {
+    let tree = Tree.parse(text) catch { BadYaml { why, .. } => fail b.wrong(at, why) }
+    let .Some(path) = tree.get("path").text() else { fail b.wrong(at, "missing field `path`") }
+    let .Some(language) = tree.get("language").text() else { fail b.wrong(at, "missing field `language`") }
+    info.language = language
+    let first = std.num.max(tree.get("start_line").number() ?? 1, 1)
+    let last = tree.get("end_line").number() ?? std.u64.MAX
+    let out = ""
+    let number: u64 = 0
+    for line in b.text_file(path, at)?.lines() {
+        number += 1
+        if number < first || number > last { continue }
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+/// Adds the lines of a code block, and returns how wide they are.
+priv fn Builder.code_lines(mut b: Builder, info: CodeInfo, code: str) -> u64 fails { DeckError } {
+    let .Some(colors) = CodeColors.find(b.theme.code_theme) else { fail whole("invalid code theme '${b.theme.code_theme}'") }
+    let size = b.font_size()
+    let background: Option<Color> = if b.theme.code_background && !info.no_background { colors.background } else { .None }
+    let hidden = hidden_prefix(b.executors, info.language)
+    let lines: Vec<str> = []
+    for line in code.lines() {
+        if hidden is .Some(prefix) { if line.starts_with(prefix) { continue } }
+        lines.push(line.replace("\t", "    "))
+    }
+    let padding = b.theme.code_padding
+    let digits = if lines.is_empty() { 0 } else { "${lines.len()}".len() }
+    let width: u64 = 1
+    let prefixes: Vec<str> = []
+    for i in 0..lines.len() {
+        let prefix = spaces(padding.horizontal)
+        if info.line_numbers {
+            let number = "${i + 1}"
+            prefix.push("${spaces(digits - number.len())}${number} ")
+        }
+        // The reference program counts the end of each line as one more cell.
+        width = std.num.max(width, std.text.str_width(prefix) + std.text.str_width(lines[i]) + 1 + padding.horizontal)
+        prefixes.push(prefix)
+    }
+    width *= size
+    let groups = info.groups.clone()
+    if !b.options.allow_mutations && groups.len() != 1 { groups = all_lines() }
+    let turn: Option<u64> = .None
+    if groups.len() > 1 {
+        turn = .Some(b.turns.len())
+        b.turns.push(groups.len())
+    }
+    let dim_style = Style { fg: colors.ink(.Comment), bg: background, size: size.to_u8() }
+    let align = b.theme.code_align
+    let block = BlockLine {
+        prefix: Text { text: "", style: dim_style },
+        line: Line.new([Text { text: "", style: dim_style }]),
+        block_width: align.widen(width),
+        block_color: background,
+        align,
+    }
+    // Empty lines above and below, which the theme can turn off.
+    if padding.vertical > 0 { b.ops.append_cloned([Op.Block(block.clone()), .Break]) }
+    let rows = colored(lines, info.language, colors, background)
+    for i in 0..lines.len() {
+        let bright: Vec<Text> = []
+        for piece in rows[i] {
+            let style = piece.style
+            style.size = size.to_u8()
+            bright.push(Text { text: piece.text.clone(), style })
+        }
+        let both = block.clone()
+        both.prefix = Text { text: prefixes[i].clone(), style: dim_style }
+        both.right_padding = padding.horizontal * size
+        let dim = both.clone()
+        dim.line = Line.new([Text { text: lines[i].clone(), style: dim_style }])
+        both.line = Line.new(bright)
+        both.highlighted = true
+        let lit: Vec<bool> = []
+        for ranges in groups {
+            let on = false
+            for (first, last) in ranges { if i + 1 >= first && i + 1 <= last { on = true } }
+            lit.push(on)
+        }
+        b.ops.push(.Code { bright: both, dim, turn, lit })
+        b.ops.push(.Break)
+    }
+    if padding.vertical > 0 { b.ops.append_cloned([Op.Block(block.clone()), .Break]) }
+    b.ops.push(.Colors { fg: b.theme.base.fg, bg: b.theme.base.bg })
+    width
+}

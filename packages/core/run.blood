@@ -1,0 +1,121 @@
+/// Code blocks that can be run, and how each language is run.
+namespace bloodpoint.core
+
+@derive(Copy, Eq, Show)
+pub enum RunKind {
+    /// Shows the code, and its output below it.
+    Output
+    /// Shows only the output.
+    Replace
+    /// Shows the image that the code writes to its output.
+    Image
+    /// Hands the whole terminal to the code until it ends.
+    Handover
+    /// Only checks that the code runs.
+    Validate
+    /// Isn't allowed to run. Shows a message that says so.
+    Disabled
+}
+
+/// A terminal for the code to run in. Without a size it takes the space that is left.
+@derive(Copy, Eq, Show)
+pub struct Pty { columns: Option<u64> = .None, rows: Option<u64> = .None, standby: bool = false }
+
+/// Something on a slide that runs.
+@derive(Eq, Show)
+pub struct Run {
+    kind: RunKind
+    executor: Executor
+    /// The code, including the lines that aren't shown.
+    code: str
+    env: Vec<(str, str)> = []
+    /// Whether it starts by itself when it appears, instead of when a key is pressed.
+    automatic: bool = false
+    pty: Option<Pty> = .None
+    should_fail: bool = false
+    /// Where it is, so that only visible code is started.
+    slide: u64
+    chunk: u64
+    line: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum RunStatus { NotStarted, Running, Success, Failure }
+
+/// What a run has shown so far. Runs that haven't started are in their default state.
+pub struct RunState {
+    status: RunStatus = .NotStarted
+    lines: Vec<Vec<Text>> = []
+    /// The widest line so far, so that the output never gets narrower.
+    widest: u64 = 0
+    /// The terminal of a run with a `Pty`, and its cursor when it is visible.
+    screen: Option<Frame> = .None
+    cursor: Option<(u64, u64)> = .None
+    /// The index of the image that the code made.
+    image: Option<u64> = .None
+}
+
+/// How to run a language.
+@derive(Eq, Show)
+pub struct Executor {
+    /// The name of the file the code is written to.
+    filename: str = ""
+    /// Programs with their arguments, run in order. `$pwd` stands for the folder with the file.
+    commands: Vec<Vec<str>> = []
+    env: Vec<(str, str)> = []
+    /// Whether to hide what all but the last command print, unless they fail.
+    quiet: bool = false
+}
+
+/// The same language can have several names.
+fn canonical(language: str) -> str {
+    let lower = language.lower()
+    match lower {
+        "bat" => "cmd",
+        "c++" => "cpp",
+        "javascript" => "js",
+        "shell" => "sh",
+        "typescript" => "ts",
+        "nu" => "nushell",
+        "powershell" => "pwsh",
+        _ => lower,
+    }
+}
+
+/// The settings for a language, or an empty tree. `all` has the languages from the presenter's own
+/// settings over the ones that come with Bloodpoint.
+priv fn language_settings(all: Tree, language: str) -> Tree {
+    let wanted = canonical(language)
+    for key in all.keys() { if canonical(key) == wanted { return all.get(key) } }
+    .Empty
+}
+
+/// Lines that start with this are run, but not shown.
+fn hidden_prefix(all: Tree, language: str) -> Option<str> {
+    language_settings(all, language).get("hidden_line_prefix").text()
+}
+
+fn Executor.find(all: Tree, language: str, choice: Option<str>) -> Executor fails { ThemeError } {
+    let settings = language_settings(all, language)
+    if settings.is_empty() { fail ThemeError { why: "cannot execute code for '${language}': not supported" } }
+    if choice is .Some(name) {
+        settings = settings.get("alternative").get(name)
+        if settings.is_empty() {
+            fail ThemeError { why: "cannot execute code for '${language}': no alternative executor '${name}' defined" }
+        }
+    }
+    let commands: Vec<Vec<str>> = []
+    if settings.get("commands") is .List(all_commands) {
+        for command in all_commands {
+            let .List(parts) = command else { fail ThemeError { why: "a command for '${language}' isn't a list" } }
+            if parts.is_empty() { fail ThemeError { why: "a command for '${language}' is empty" } }
+            commands.push(parts.map { part => part.text() ?? "" })
+        }
+    }
+    let filename = settings.get("filename").text() ?? ""
+    if commands.is_empty() || filename.is_empty() { fail ThemeError { why: "'${language}' needs a filename and commands" } }
+    let env: Vec<(str, str)> = []
+    let variables = settings.get("environment")
+    for name in variables.keys() { env.push((name.clone(), variables.get(name).text() ?? "")) }
+    Executor { filename, commands, env, quiet: settings.get("quiet").boolean() ?? false }
+}

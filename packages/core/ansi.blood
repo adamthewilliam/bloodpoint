@@ -1,0 +1,101 @@
+/// Text that programs print, with its colors. Everything else they try to do is ignored.
+namespace bloodpoint.core
+
+/// Turns printed lines into styled text. Colors carry over from one line to the next.
+pub fn read_ansi(lines: [str]) -> Vec<Vec<Text>> {
+    let style = Style {}
+    let out: Vec<Vec<Text>> = []
+    for line in lines { out.push(read_ansi_line(line, mut style)) }
+    out
+}
+
+priv fn read_ansi_line(line: str, mut style: Style) -> Vec<Text> {
+    let row: Vec<Text> = []
+    let text = ""
+    let at: u64 = 0
+    while at < line.len() {
+        let c = line.byte(at)
+        if c != 27 {
+            let len = std.text.decode_char(line, at).len
+            if c == '\t' { text.push("    ") } else if c >= 32 && c != 127 { text.push(line[at..at + len]) }
+            at += len
+            continue
+        }
+        let end = escape_end(line, at)
+        if at + 1 < line.len() && line.byte(at + 1) == '[' && end > at + 2 && line.byte(end - 1) == 'm' {
+            if !text.is_empty() { row.push(Text { text: std.mem.replace(mut text, ""), style }) }
+            apply_codes(line[at + 2..end - 1].clone(), mut style)
+        }
+        at = end
+    }
+    if !text.is_empty() { row.push(Text { text, style }) }
+    row
+}
+
+/// The byte after the control sequence that starts at `at`.
+priv fn escape_end(line: str, at: u64) -> u64 {
+    let i = at + 1
+    if i >= line.len() { return line.len() }
+    let kind = line.byte(i)
+    i += 1
+    if kind == '[' {
+        while i < line.len() && (line.byte(i) < 64 || line.byte(i) > 126) { i += 1 }
+        return std.num.min(i + 1, line.len())
+    }
+    if kind == ']' || kind == 'P' || kind == '_' || kind == '^' || kind == 'X' {
+        while i < line.len() {
+            if line.byte(i) == 7 { return i + 1 }
+            if line.byte(i) == 27 && i + 1 < line.len() && line.byte(i + 1) == '\\' { return i + 2 }
+            i += 1
+        }
+    }
+    std.num.min(i, line.len())
+}
+
+priv fn apply_codes(text: str, mut style: Style) {
+    let codes: Vec<u64> = []
+    for part in text.replace(":", ";").split(";") {
+        codes.push(std.num.parse_u64(part) catch { std.Malformed { .. } | std.Overflow => 0 })
+    }
+    let i: u64 = 0
+    while i < codes.len() {
+        let code = codes[i]
+        i += 1
+        match code {
+            0 => { style = Style {} }
+            1 => { style.bold = true }
+            3 => { style.italics = true }
+            4 => { style.underlined = true }
+            9 => { style.strikethrough = true }
+            22 => { style.bold = false }
+            23 => { style.italics = false }
+            24 => { style.underlined = false }
+            29 => { style.strikethrough = false }
+            38 => { style.fg = color_code(codes, mut i) ?? style.fg }
+            39 => { style.fg = .None }
+            48 => { style.bg = color_code(codes, mut i) ?? style.bg }
+            49 => { style.bg = .None }
+            n => {
+                if n >= 30 && n <= 37 { style.fg = Color.from_8bit(n - 30) }
+                if n >= 40 && n <= 47 { style.bg = Color.from_8bit(n - 40) }
+                if n >= 90 && n <= 97 { style.fg = Color.from_8bit(n - 82) }
+                if n >= 100 && n <= 107 { style.bg = Color.from_8bit(n - 92) }
+            }
+        }
+    }
+}
+
+/// Reads the `5;n` or `2;r;g;b` after 38 or 48. `None` when it isn't complete.
+priv fn color_code(codes: [u64], mut i: u64) -> Option<Option<Color>> {
+    let left = codes.len() - i
+    if left >= 2 && codes[i] == 5 {
+        i += 2
+        return .Some(Color.from_8bit(std.num.min(codes[i - 1], 255)))
+    }
+    if left >= 4 && codes[i] == 2 {
+        i += 4
+        if codes[i - 3] > 255 || codes[i - 2] > 255 || codes[i - 1] > 255 { return .None }
+        return .Some(.Some(.Rgb { r: codes[i - 3].to_u8(), g: codes[i - 2].to_u8(), b: codes[i - 1].to_u8() }))
+    }
+    .None
+}

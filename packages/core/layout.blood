@@ -1,0 +1,666 @@
+/// Places drawing steps on a grid of cells. This is the only place that decides where things go.
+namespace bloodpoint.core
+
+/// The slide can't be drawn at this size.
+pub struct TooSmall { why: str }
+
+/// The screen, in cells and in pixels.
+@derive(Copy, Eq, Show)
+pub struct Screen { size: Size, pixel_width: u64, pixel_height: u64 }
+
+/// A screen whose cells are twice as tall as wide, for when the real pixel size isn't known.
+pub fn Screen.new(size: Size) -> Screen { Screen { size, pixel_width: size.width * 10, pixel_height: size.height * 20 } }
+
+/// An image's own size, in pixels.
+@derive(Copy, Eq, Show)
+pub struct ImageInfo { width: u64, height: u64 }
+
+/// What drawing steps refer to.
+pub struct Assets {
+    images: Vec<ImageInfo> = []
+    runs: Vec<Run> = []
+    states: Vec<RunState> = []
+    looks: RunLooks = RunLooks {}
+    /// The slide's own colors.
+    base: Style = Style {}
+}
+
+/// How runs look, from the theme.
+pub struct RunLooks {
+    running: Style = Style {}
+    success: Style = Style {}
+    failure: Style = Style {}
+    not_started: Style = Style {}
+    screen: Style = Style {}
+    cursor: str = " "
+    cursor_highlight: Style = Style {}
+    standby: Vec<str> = []
+}
+
+/// No line is made narrower than this. The slide is refused instead.
+priv const MINIMUM_LINE: u64 = 10
+
+fn minus(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+@derive(Copy)
+priv struct Area { columns: u64, rows: u64, width: u64, height: u64, left: u64, top: u64 }
+
+priv fn Area.cell_width(a: Area) -> f64 { if a.columns == 0 { 0.0 } else { a.width.to_f64() / a.columns.to_f64() } }
+priv fn Area.cell_height(a: Area) -> f64 { if a.rows == 0 { 0.0 } else { a.height.to_f64() / a.rows.to_f64() } }
+
+priv fn Area.narrower(a: Area, by: u64) -> Area {
+    let width = minus(a.width, (a.cell_width() * by.to_f64()).to_u64())
+    Area { columns: minus(a.columns, by), width, ..a }
+}
+
+priv fn Area.shorter(a: Area, by: u64) -> Area {
+    let height = minus(a.height, (a.cell_height() * by.to_f64()).to_u64())
+    Area { rows: minus(a.rows, by), height, ..a }
+}
+
+priv fn Area.from_left(a: Area, by: u64) -> Area { Area { left: a.left + by, ..a.narrower(by) } }
+priv fn Area.from_top(a: Area, by: u64) -> Area { Area { top: a.top + by, ..a.shorter(by) } }
+
+@derive(Copy)
+priv struct Column { left: u64, right: u64, row: u64 }
+
+priv struct Columns { all: Vec<Column>, current: Option<u64>, margin: Margin, grid: Option<Style>, top: u64 }
+
+priv struct Painter {
+    frame: Frame
+    assets: Assets
+    row: u64
+    column: u64
+    /// The height of the tallest text on the current row.
+    row_height: u64
+    /// The colors for text without its own.
+    ink: Style
+    /// The slide's colors, which `ink` goes back to after each line.
+    slide_ink: Style
+    areas: Vec<Area>
+    columns: Option<Columns>
+    /// The lowest row the cursor has reached. What follows columns starts here.
+    deepest: u64
+    /// One past the lowest row with something on it, even if that is off the screen.
+    lowest: u64
+}
+
+/// Draws steps on an empty screen.
+pub fn layout(ops: [Op], assets: Assets, screen: Screen) -> Frame fails { TooSmall } {
+    let frame = Frame.blank(screen.size)
+    draw_over(mut frame, ops, assets, screen)?
+    frame
+}
+
+/// Draws steps over what a frame already shows.
+pub fn draw_over(mut frame: Frame, ops: [Op], assets: Assets, screen: Screen) fails { TooSmall } {
+    let whole = Area {
+        columns: screen.size.width,
+        rows: screen.size.height,
+        width: screen.pixel_width,
+        height: screen.pixel_height,
+        left: 0,
+        top: 0,
+    }
+    let p = Painter {
+        frame: std.mem.replace(mut frame, Frame.blank(Size { width: 0, height: 0 })),
+        assets: assets.clone(),
+        row: 0,
+        column: 0,
+        row_height: 1,
+        ink: Style {},
+        slide_ink: Style {},
+        areas: [whole],
+        columns: .None,
+        deepest: 0,
+        lowest: 0,
+    }
+    let result = try { for op in ops { p.draw(op)? } }
+    let below = minus(p.lowest, screen.size.height)
+    let Painter { frame: drawn, .. } = p
+    frame = drawn
+    frame.overflow = std.num.max(frame.overflow, below)
+    result?
+}
+
+priv fn Painter.area(p: Painter) -> Area { p.areas[p.areas.len() - 1] }
+
+// --- Cells --------------------------------------------------------------------------------------
+
+priv fn Painter.put(mut p: Painter, row: u64, column: u64, move text: str, style: Style) {
+    let size = p.frame.size
+    if row < size.height && column < size.width {
+        p.frame.cells[row * size.width + column] = Cell { text: move text, style }
+    }
+}
+
+/// Draws text in one style. When it is code that was colored, its cells are marked.
+priv fn Painter.print(mut p: Painter, text: str, own: Style, highlighted: bool = false) {
+    let style = p.ink
+    style.merge(own)
+    style.code = highlighted
+    let size = std.num.max(style.size, 1).to_u64()
+    if p.row + size > p.frame.size.height {
+        if !text.trim().is_empty() { p.lowest = std.num.max(p.lowest, p.row + size) }
+        return
+    }
+    let clean = printable(text)
+    let at: u64 = 0
+    while at < clean.len() {
+        let end = std.text.next_grapheme(clean, at)
+        let piece = clean[at..end].clone()
+        at = end
+        let (row, column) = (p.row, p.column)
+        let width = std.text.str_width(piece)
+        if width == 0 {
+            // Accents and joiners belong to the character before them.
+            if column > 0 && column <= p.frame.size.width && row < p.frame.size.height {
+                p.frame.cells[row * p.frame.size.width + column - 1].text.push(piece)
+            }
+            continue
+        }
+        p.put(row, column, move piece, style)
+        for extra in 1..width * size { p.put(row, column + extra, "", style) }
+        p.column += width * size
+    }
+    p.row_height = std.num.max(p.row_height, size)
+}
+
+/// The text without control characters, which could move the cursor or change the terminal.
+pub fn printable(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        let code: u32 = c.c
+        if !(code < 32 || code >= 127 && code < 160) { out.push(text[at..at + c.len]) }
+        at += c.len
+    }
+    out
+}
+
+priv fn Painter.next_row(mut p: Painter) {
+    p.row += p.row_height
+    p.column = 0
+    p.row_height = 1
+}
+
+// --- Lines --------------------------------------------------------------------------------------
+
+/// Where a line starts and how much room it has.
+@derive(Copy)
+priv struct Span { room: u64, left: u64 }
+
+priv fn place(align: Alignment, area: Area, width: u64) -> Span {
+    let columns = area.columns
+    let span: Span = match align {
+        .Left { margin } => {
+            let m = fit(columns, margin.cells(columns), 0)
+            Span { room: columns - m * 2, left: m }
+        }
+        .Right { margin } => {
+            let m = fit(columns, margin.cells(columns), 0)
+            let left = std.num.max(minus(minus(columns, m), width), m)
+            Span { room: columns - m - left, left }
+        }
+        .Center { minimum_margin, minimum_size } => {
+            let least = std.num.min(columns, minimum_size)
+            let m = fit(columns, minimum_margin.cells(columns), least)
+            let room = std.num.max(std.num.min(width, columns - m * 2), least)
+            Span { room, left: std.num.max((columns - room) / 2, m) }
+        }
+    }
+    Span { room: span.room, left: span.left + area.left }
+}
+
+/// A margin that doesn't fit on both sides is ignored.
+priv fn fit(columns: u64, margin: u64, extra: u64) -> u64 { if margin * 2 + extra > columns { 0 } else { margin } }
+
+priv struct Drawing { prefix: Text, repeat_prefix: bool, right_padding: u64, span: Span, block: bool, block_color: Option<Color>, centered: bool, highlighted: bool }
+
+priv fn Painter.draw_line(mut p: Painter, line: Line, d: Drawing) fails { TooSmall } {
+    let prefix_width = d.prefix.width()
+    if line.width() + prefix_width + d.right_padding > d.span.room && d.span.room <= MINIMUM_LINE {
+        fail TooSmall { why: "screen is too small" }
+    }
+    let room = minus(minus(d.span.room, prefix_width), d.right_padding)
+    let size = line.height()
+    p.column = d.span.left
+    if prefix_width > 0 { p.print(d.prefix.text, d.prefix.style) }
+    let used: u64 = 0
+    let first = true
+    for row in line.wrap(room) {
+        if !first {
+            p.fill_block(d, room, used, size)
+            p.row += size
+            used = 0
+            let width: u64 = 0
+            for piece in row { width += piece.width() }
+            p.column = d.span.left + if d.centered { minus(room, width) / 2 } else { 0 }
+            if prefix_width > 0 {
+                if d.repeat_prefix {
+                    p.print(d.prefix.text, d.prefix.style)
+                } else {
+                    if d.block_color.is_some() { p.ink.bg = d.block_color }
+                    p.print(spaces(prefix_width / size), Style { size: size.to_u8() })
+                }
+            }
+        }
+        first = false
+        for piece in row {
+            used += piece.width()
+            p.print(piece.text, piece.style, d.highlighted)
+            if piece.style != (Style {}) { p.ink = p.slide_ink }
+        }
+    }
+    p.fill_block(d, room, used, size)
+}
+
+/// Colors the rest of the row, so that a block has straight edges.
+priv fn Painter.fill_block(mut p: Painter, d: Drawing, room: u64, used: u64, size: u64) {
+    if !d.block { return }
+    let left = minus(room, used) + d.right_padding
+    if left == 0 { return }
+    if d.block_color.is_some() { p.ink.bg = d.block_color }
+    p.print(spaces(left / size), Style { size: size.to_u8() })
+}
+
+pub fn spaces(count: u64) -> str { repeated(" ", count) }
+
+pub fn repeated(text: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(text) }
+    out
+}
+
+// --- Steps --------------------------------------------------------------------------------------
+
+priv fn Painter.draw(mut p: Painter, op: Op) fails { TooSmall } {
+    match op {
+        .Clear => {
+            for i in 0..p.frame.cells.len() { p.frame.cells[i] = Cell { text: " ", style: Style {} } }
+            p.frame.images.clear()
+            p.frame.background = p.ink.bg
+            let area = p.area()
+            p.row = area.top
+            p.column = area.left
+            p.row_height = 1
+            p.deepest = 0
+            p.lowest = 0
+        }
+        .Area { margin, top, bottom } => {
+            let now = p.area()
+            let side = margin.cells(now.columns)
+            let inner = Area { left: now.left + side, ..now.narrower(side * 2) }.shorter(bottom).from_top(top)
+            if inner.top != p.row { p.to_row(inner.top) }
+            p.areas.push(inner)
+        }
+        .EndArea => { if p.areas.len() > 1 { let _ = p.areas.pop() ?? p.areas[0] } }
+        .Colors { fg, bg } => {
+            p.slide_ink = Style { fg, bg }
+            p.ink = p.slide_ink
+        }
+        .ToMiddle => {
+            let area = p.area()
+            p.to_row(area.top + area.rows / 2)
+        }
+        .ToRow(row) => p.to_row(p.area().top + row),
+        .ToBottomRow(row) => {
+            let area = p.area()
+            p.to_row(area.top + minus(minus(area.rows, row), 1))
+        }
+        .Text { line, align } => {
+            let d = Drawing {
+                prefix: Text.plain(""),
+                repeat_prefix: false,
+                right_padding: 0,
+                span: place(align, p.area(), line.width()),
+                block: false,
+                block_color: .None,
+                centered: align is .Center { .. },
+                highlighted: false,
+            }
+            p.draw_line(line, d)?
+            p.ink = p.slide_ink
+        }
+        .Block(b) => {
+            let d = Drawing {
+                prefix: b.prefix.clone(),
+                repeat_prefix: b.repeat_prefix,
+                right_padding: b.right_padding,
+                span: place(b.align, p.area(), b.block_width * b.line.height()),
+                block: true,
+                block_color: b.block_color,
+                centered: false,
+                highlighted: b.highlighted,
+            }
+            p.draw_line(b.line, d)?
+            p.ink = p.slide_ink
+        }
+        .Break => p.next_row(),
+        .Rule { width, heading, size } => p.draw_rule(width, heading, size)?,
+        .Code { bright, .. } => p.draw(.Block(bright.clone()))?,
+        .Status { run, width, size } => {
+            let looks: view RunLooks = p.assets.looks
+            let label = match p.assets.states[run].status {
+                .Running => Text { text: "running", style: looks.running },
+                .Success => Text { text: "finished", style: looks.success },
+                .Failure => Text { text: "finished with error", style: looks.failure },
+                .NotStarted => Text { text: "not started", style: looks.not_started },
+            }
+            p.draw(.Break)?
+            p.draw_rule(width, [Text.plain(" ["), label, Text.plain("] ")], size)?
+            p.draw(.Break)?
+        }
+        .Output { run, width, align, style, padding, size } => p.draw_output(run, width, align, style, padding, size)?,
+        .Terminal { run, size } => p.draw_terminal(run, size)?,
+        .RunImage(run) => {
+            if p.assets.states[run].image is .Some(image) {
+                p.draw(.Image(ImageOp { image, size: .Natural, z_index: 0 - 2 }))?
+            } else if p.assets.states[run].status == .Failure {
+                p.draw(.Failure(run))?
+            }
+        }
+        .Refusal { run, line, align } => {
+            if p.assets.states[run].status != .NotStarted {
+                p.draw(.Break)?
+                p.draw(.Text { line: line.clone(), align })?
+                p.draw(.Break)?
+            }
+        }
+        .Failure(run) => {
+            if p.assets.states[run].status == .Failure {
+                for row in p.assets.states[run].lines.clone() {
+                    let line = Line.new(row.map { t => Text { text: t.text.clone(), style: p.assets.looks.failure } })
+                    p.draw(.Text { line, align: .Left { margin: .Percent(25) } })?
+                    p.draw(.Break)?
+                }
+            }
+        }
+        .Image(image) => p.draw_image(image),
+        .Columns(widths, margin, grid) => p.start_columns(widths, margin, grid),
+        .Column(index) => p.enter_column(index),
+        .EndColumns => p.end_columns(),
+        .Footer { left, center, right, height } => p.draw_footer([left.clone(), center.clone(), right.clone()], height)?,
+        .Progress { character, style, slide, slides } => {
+            let total = p.area().columns / std.num.max(std.text.str_width(character), 1)
+            let filled = if slides <= 1 { 0 } else {
+                std.f64.ceil(total.to_f64() * ((slide - 1).to_f64() / (slides - 1).to_f64())).to_u64()
+            }
+            p.draw(.ToBottomRow(0))?
+            p.draw(.Text { line: Line.new([Text { text: repeated(character, filled), style }]), align: LEFT })?
+        }
+        .Box { width, height } => {
+            let whole = p.areas[0]
+            let side = minus(whole.columns, width) / 2
+            p.areas.push(Area { left: side, ..whole.narrower(side * 2) })
+            p.row = minus(whole.rows, height) / 2
+        }
+    }
+    if p.columns is .Some(c) {
+        if c.current is .Some(index) {
+            let all = c.all.clone()
+            all[index].row = p.row
+            p.columns = .Some(Columns { all, current: c.current, margin: c.margin, grid: c.grid, top: c.top })
+        }
+    }
+    p.deepest = std.num.max(p.deepest, p.row)
+}
+
+priv fn Painter.draw_rule(mut p: Painter, width: Option<u64>, heading: [Text], size: u8) fails { TooSmall } {
+    let columns = p.area().columns
+    let cells = std.num.min(width ?? columns, columns) / size.to_u64()
+    let style = Style { size }
+    let label: Vec<Text> = []
+    for piece in heading {
+        let own = piece.style
+        own.merge(style)
+        label.push(Text { text: piece.text.clone(), style: own })
+    }
+    let used: u64 = 0
+    for piece in heading { used += std.text.str_width(piece.text) }
+    let dashes = minus(cells, used)
+    let pieces: Vec<Text> = [Text { text: repeated("—", dashes / 2), style }]
+    pieces.append_cloned(label)
+    pieces.push(Text { text: repeated("—", dashes - dashes / 2), style })
+    let align = Alignment.Center { minimum_margin: .Fixed(0), minimum_size: 1 }
+    p.draw(.Block(BlockLine { line: Line.new(pieces), block_width: cells, align }))?
+}
+
+priv fn Painter.draw_output(
+    mut p: Painter,
+    run: u64,
+    width: u64,
+    align: Alignment,
+    style: Style,
+    padding: Padding,
+    size: u8,
+) fails { TooSmall } {
+    if p.assets.states[run].status == .NotStarted { return }
+    if style.bg.is_some() { p.draw(.Colors { fg: style.fg, bg: style.bg })? }
+    let lines = p.assets.states[run].lines.clone()
+    if !lines.is_empty() {
+        let widest = p.assets.states[run].widest
+        let block_width = if align.has_margin() { std.num.max(width, widest) } else { widest }
+        let rows: Vec<Vec<Text>> = []
+        for _ in 0..padding.vertical { rows.push([Text.plain(" ")]) }
+        rows.append_move(move lines)
+        for _ in 0..padding.vertical { rows.push([Text.plain(" ")]) }
+        for row in rows {
+            let line = Line.new(row.map { t => {
+                let own = t.style
+                own.merge(Style { size })
+                Text { text: t.text.clone(), style: own }
+            } })
+            p.draw(.Block(BlockLine {
+                prefix: Text { text: spaces(padding.horizontal), style: Style { size } },
+                right_padding: padding.horizontal,
+                line,
+                block_width,
+                align,
+                block_color: style.bg,
+            }))?
+            p.draw(.Break)?
+        }
+    }
+    p.draw(.Colors { fg: p.assets.base.fg, bg: p.assets.base.bg })?
+}
+
+/// Draws the terminal of a run. Before it starts it is empty, or shows the standby picture.
+priv fn Painter.draw_terminal(mut p: Painter, run: u64, size: u8) fails { TooSmall } {
+    let .Some(pty) = p.assets.runs[run].pty else { return }
+    let area = p.area()
+    let cells = size.to_u64()
+    let fixed = pty.columns.is_some() && pty.rows.is_some()
+    let columns = if fixed { pty.columns ?? 80 } else { area.columns / cells }
+    let rows = if fixed { pty.rows ?? 24 } else { minus(area.rows, minus(p.row, area.top)) / cells }
+    p.frame.terminals.push(TerminalSize { run, columns: std.num.max(columns, 1), rows: std.num.max(rows, 1) })
+    let align = Alignment.Center { minimum_margin: .Fixed(0), minimum_size: 0 }
+    let base = p.assets.looks.screen
+    if p.assets.states[run].status == .NotStarted {
+        if !pty.standby { return }
+        let picture = p.assets.looks.standby.clone()
+        let start = minus(rows / 2, picture.len() / 2)
+        for row in 0..rows {
+            let line: Vec<Text> = [Text { text: "", style: Style { size } }]
+            if row >= start && row < start + picture.len() {
+                let art = picture[row - start].clone()
+                let padding = minus(columns / 2, std.text.str_width(art) / 2)
+                line = [Text { text: "${spaces(padding)}${art}", style: Style { size, ..base } }]
+            }
+            p.draw(.Block(BlockLine { line: Line.new(line), block_width: columns, block_color: base.bg, align }))?
+            p.draw(.Break)?
+        }
+        return
+    }
+    let .Some(shown) = p.assets.states[run].screen.clone() else { return }
+    let cursor = p.assets.states[run].cursor
+    for row in 0..shown.size.height {
+        let line: Vec<Text> = []
+        for column in 0..shown.size.width {
+            let cell = shown.cells[row * shown.size.width + column].clone()
+            let style = cell.style
+            style.size = size
+            if style.fg.is_none() { style.fg = base.fg }
+            if style.bg.is_none() { style.bg = base.bg }
+            let text = cell.text
+            if cursor is .Some((r, c)) {
+                if r == row && c == column {
+                    if text == " " { text = p.assets.looks.cursor.clone() } else { style = p.assets.looks.cursor_highlight }
+                }
+            }
+            line.push(Text { text, style })
+        }
+        p.draw(.Block(BlockLine { line: Line.new(line), block_width: shown.size.width, align }))?
+        p.draw(.Break)?
+    }
+}
+
+priv fn Painter.to_row(mut p: Painter, row: u64) {
+    p.row = row
+}
+
+priv fn Painter.start_columns(mut p: Painter, widths: [u64], margin: Margin, grid: Option<Style>) {
+    if p.columns.is_some() { p.end_columns() }
+    let area = p.area()
+    let units: u64 = 0
+    for w in widths { units += w }
+    let unit = area.columns.to_f64() / std.num.max(units, 1).to_f64()
+    let all: Vec<Column> = []
+    let left = area.left
+    for w in widths {
+        let right = left + (w.to_f64() * unit).to_u64()
+        all.push(Column { left, right, row: p.row })
+        left = right
+    }
+    p.columns = .Some(Columns { all, current: .None, margin, grid, top: p.row })
+}
+
+priv fn Painter.enter_column(mut p: Painter, index: u64) {
+    let .Some(c) = p.columns.clone() else { return }
+    if index >= c.all.len() { return }
+    if c.current.is_some() { let _ = p.areas.pop() ?? p.areas[0] }
+    let column = c.all[index]
+    let outer = p.area()
+    let width = minus(column.right, column.left)
+    let pixels = (outer.cell_width() * width.to_f64()).to_u64()
+    let area = Area { columns: width, width: pixels, ..outer }.shorter(minus(column.row, outer.top))
+    area = Area { left: column.left, top: column.row, ..area }
+    let gap = c.margin.cells(p.areas[0].columns)
+    if index == 0 {
+        area = area.narrower(gap)
+    } else if index == c.all.len() - 1 {
+        area = area.from_left(gap)
+    } else {
+        area = area.from_left(gap / 2).narrower(gap / 2)
+    }
+    p.areas.push(area)
+    p.row = column.row
+    p.columns = .Some(Columns { all: c.all.clone(), current: .Some(index), margin: c.margin, grid: c.grid, top: c.top })
+}
+
+priv fn Painter.end_columns(mut p: Painter) {
+    let .Some(c) = p.columns.clone() else { return }
+    let lowest: u64 = 0
+    for column in c.all { lowest = std.num.max(lowest, column.row) }
+    if c.grid is .Some(style) {
+        for row in c.top..=lowest {
+            p.row = row
+            for i in 1..c.all.len() {
+                p.column = c.all[i].left
+                p.print("│", style)
+            }
+        }
+        p.ink = p.slide_ink
+    }
+    if c.current.is_some() {
+        p.column = 0
+        p.row = p.deepest
+        let _ = p.areas.pop() ?? p.areas[0]
+        p.columns = .None
+    }
+}
+
+priv fn Painter.draw_footer(mut p: Painter, parts: [Option<FooterContent>; 3], height: u64) fails { TooSmall } {
+    let rows = minus(p.area().rows, p.row)
+    p.draw(.Area { margin: .Fixed(1), top: minus(rows, height), bottom: 0 })?
+    let aligns = [LEFT, CENTER, RIGHT]
+    let spots: [ImageSpot; 3] = [.Cursor, .Center, .Right]
+    for i in 0..3u64 {
+        match parts[i] {
+            .None => {}
+            .Some(.Text(line)) => {
+                p.draw(.ToBottomRow(height / 2))?
+                p.draw(.Text { line: line.clone(), align: aligns[i] })?
+            }
+            .Some(.Image(image)) => {
+                p.draw(.Area { margin: .Fixed(0), top: 1, bottom: 1 })?
+                if i == 0 { p.column = p.area().left }
+                p.draw(.ToBottomRow(minus(height, 2)))?
+                p.draw(.Image(ImageOp { image, size: .Natural, spot: spots[i], z_index: 0 - 2 }))?
+                p.draw(.EndArea)?
+            }
+        }
+    }
+    p.draw(.EndArea)?
+}
+
+// --- Images -------------------------------------------------------------------------------------
+
+/// The size of an image in cells, no larger than fits below `row`.
+priv fn shrink(area: Area, natural_width: f64, natural_height: f64, row: u64) -> (u64, u64) {
+    let (width, height) = (std.f64.floor(natural_width), std.f64.floor(natural_height))
+    let ratio = height / width
+    let widest = (area.columns.to_f64() * (1.0 - 0.05)).to_u64()
+    let columns = (width / area.cell_width()).to_u64()
+    let rows = (height / area.cell_height()).to_u64()
+    let available = minus(area.rows, row)
+    if rows > available {
+        columns = std.f64.round(columns.to_f64() * (available.to_f64() / rows.to_f64())).to_u64()
+    }
+    columns = std.num.min(columns, widest)
+    let cell_ratio = (area.rows.to_f64() / area.height.to_f64()) / (area.columns.to_f64() / area.width.to_f64())
+    let fitted = std.f64.round(columns.to_f64() * ratio * cell_ratio).to_u64()
+    (std.num.max(columns, 1), std.num.max(fitted, 1))
+}
+
+priv fn Painter.draw_image(mut p: Painter, op: ImageOp) {
+    let area = p.area()
+    let info = p.assets.images[op.image]
+    let start = p.row
+    let row = minus(start, area.top)
+    if area.columns == 0 || area.rows == 0 || area.width == 0 || area.height == 0 { return }
+    let (w, h) = (info.width.to_f64(), info.height.to_f64())
+    let (columns, rows) = match op.size {
+        .Natural => shrink(area, w, h, row),
+        .Width(percent) => {
+            let cut = std.f64.ceil(area.columns.to_f64() * (1.0 - percent.to_f64() / 100.0)).to_u64()
+            let scaled = area.narrower(cut)
+            let wide = scaled.columns.to_f64() * scaled.cell_width()
+            shrink(area, wide, wide * (h / w), row)
+        }
+        .Cells { columns: c, rows: r } => (c, r),
+        .Stretch | .Cover => (area.columns, area.rows),
+        .Contain => {
+            let natural_columns = w / area.cell_width()
+            let natural_rows = h / area.cell_height()
+            let scale = std.num.min(area.columns.to_f64() / natural_columns, area.rows.to_f64() / natural_rows)
+            (
+                std.num.max(std.f64.round(natural_columns * scale), 1.0).to_u64(),
+                std.num.max(std.f64.round(natural_rows * scale), 1.0).to_u64(),
+            )
+        }
+    }
+    let column = match op.spot {
+        .Cursor => area.left,
+        .Center => area.left + minus(area.columns / 2, columns / 2),
+        .Right => area.left + minus(area.columns, columns),
+    }
+    let top = if op.size is .Contain { start + minus(area.rows, rows) / 2 } else { start }
+    let at = Placement { row: top, column: if op.size is .Contain { area.left + minus(area.columns, columns) / 2 } else { column }, rows, columns, z_index: op.z_index }
+    p.frame.images.push(Shown { image: op.image, at, cover: op.size is .Cover, opacity: op.opacity })
+    p.column = area.left
+    p.row = if op.behind { start } else { start + rows }
+    p.lowest = std.num.max(p.lowest, if op.behind { 0u64 } else { start + rows })
+    p.ink = p.slide_ink
+}

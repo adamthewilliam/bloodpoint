@@ -1,0 +1,89 @@
+namespace bloodpoint.term
+
+/// A picture that is red on the left and blue on the right.
+priv fn two_halves(width: u64, height: u64) -> Picture {
+    let pixels: Vec<u8> = []
+    for _ in 0..height { for x in 0..width { pixels.push_bytes(if x * 2 < width { [255u8, 0, 0, 255] } else { [0u8, 0, 255, 255] }) } }
+    Picture { width, height, pixels }
+}
+
+priv fn place(columns: u64, rows: u64) -> bloodpoint.core.Placement {
+    bloodpoint.core.Placement { row: 1, column: 2, rows, columns, z_index: 0 - 2 }
+}
+
+test "blocks show a picture's colors and leave text alone" {
+    let frame = bloodpoint.core.Frame.blank(bloodpoint.core.Size { width: 8, height: 4 })
+    frame.cells[1 * 8 + 3].text = "x"
+    paint_blocks(mut frame, bloodpoint.core.Shown { image: 0, at: place(4, 2) }, two_halves(40, 40))
+    let red = Option.Some(bloodpoint.core.Color.Rgb { r: 255, g: 0, b: 0 })
+    let blue = Option.Some(bloodpoint.core.Color.Rgb { r: 0, g: 0, b: 255 })
+    assert frame.cells[1 * 8 + 2].text == "▀" && frame.cells[1 * 8 + 2].style.fg == red && frame.cells[1 * 8 + 2].style.bg == red
+    assert frame.cells[1 * 8 + 5].style.fg == blue
+    assert frame.cells[1 * 8 + 3].text == "x" && frame.cells[1 * 8 + 3].style.bg == red
+    assert frame.cells[0].text == " " && frame.cells[1 * 8 + 6].text == " "
+}
+
+test "a picture that fills the screen is cut evenly" {
+    let part = two_halves(100, 50).middle(10, 10)
+    assert part.x == 25 && part.y == 0 && part.width == 50 && part.height == 50
+    let tall = two_halves(50, 100).middle(20, 10)
+    assert tall.x == 0 && tall.y == 37 && tall.width == 50 && tall.height == 25
+}
+
+test "sixel pictures arrive with the right colors" {
+    let screen = vt.Terminal.new(24, 80)
+    screen.feed_str(sixel_place(two_halves(20, 12), place(2, 1)))
+    let events: Vec<vt.Event> = []
+    screen.drain_events(mut events)
+    // Decoded by hand: the first column is only red, and the last only blue.
+    let bytes = sixel_place(two_halves(4, 6), place(2, 1))
+    assert bytes.contains("#180~~$$#5!2?") || bytes.contains("#180~~??$$") || bytes.contains("#180~~")
+    assert !bytes.contains("#180~~~")
+}
+
+test "iterm2 pictures carry the whole file" {
+    let file: Vec<u8> = [1, 2, 3, 4]
+    let out = iterm2_place(file, place(5, 3))
+    assert out.contains("size=4;width=5;height=3") && out.contains(":AQIDBA==\u{7}") && out.starts_with("\u{1b}[2;3H")
+}
+
+test "the closest of 256 colors" {
+    assert nearest(255, 0, 0) == 196 && nearest(8, 8, 8) == 232 && nearest(95, 135, 175) == 67
+}
+
+test "drawing changes gives the same screen as drawing everything" (seed: u64, mut random: std.Tape) {
+    let size = bloodpoint.core.Size { width: 1 + random.pick(12), height: 1 + random.pick(4) }
+    let texts = ["a", "b", " ", " ", "你", "é"]
+    let colors: [Option<bloodpoint.core.Color>; 3] = [.None, .Some(bloodpoint.core.Color.Red), .Some(bloodpoint.core.Color.Rgb { r: 1, g: 2, b: 3 })]
+    let screen = vt.Terminal.new(size.height, size.width)
+    let old: Option<bloodpoint.core.Frame> = .None
+    for _ in 0..3u64 {
+        let frame = bloodpoint.core.Frame.blank(size)
+        frame.background = colors[random.pick(3)]
+        let at: u64 = 0
+        while at < frame.cells.len() {
+            let text = texts[random.pick(texts.len())].clone()
+            let wide = std.text.str_width(text)
+            if at % size.width + wide > size.width { text = "a" }
+            let style = bloodpoint.core.Style { fg: colors[random.pick(3)], bg: colors[random.pick(3)], bold: random.pick(2) == 0 }
+            frame.cells[at] = bloodpoint.core.Cell { text, style }
+            if std.text.str_width(frame.cells[at].text) == 2 {
+                frame.cells[at + 1] = bloodpoint.core.Cell { text: "", style }
+                at += 1
+            }
+            at += 1
+        }
+        screen.feed_str(draw(frame, old, Abilities {}, ""))
+        for y in 0..size.height {
+            for x in 0..size.width {
+                let want: view bloodpoint.core.Cell = frame.cells[y * size.width + x]
+                let look = screen.style_at(y, x)
+                if want.text == "" { continue }
+                let got = if screen.cell(y, x).content() is .Scalar(c) { std.text.from_scalar(c) } else { " " }
+                assert got == want.text
+                assert (look.attrs & vt.ATTR_BOLD != 0) == want.style.bold || want.text == " "
+            }
+        }
+        old = .Some(frame)
+    }
+}

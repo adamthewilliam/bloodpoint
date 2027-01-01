@@ -1,0 +1,11 @@
+Package {
+    name: "bloodpoint.compat"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "image", source: .Blood }
+        Dep { name: "bloodpoint.core" }
+        Dep { name: "bloodpoint.runner", allow_ffi: true }
+        Dep { name: "bloodpoint.web" }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+    ]
+}

@@ -1,0 +1,103 @@
+/// Measures how closely Bloodpoint's screens match the ones saved from the reference program.
+namespace bloodpoint.compat
+
+/// How many things matched, out of how many were compared.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Tally { matched: u64 = 0, total: u64 = 0 }
+
+pub fn Tally.add(mut t: Tally, matched: bool) {
+    t.total += 1
+    if matched { t.matched += 1 }
+}
+
+/// Hundredths of a percent, rounded down so that only a perfect score reads as 100%.
+pub fn Tally.points(t: Tally) -> u64 { if t.total == 0 { 0 } else { t.matched * 10_000 / t.total } }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Board {
+    /// The reference program's own test cases that match exactly.
+    cases: Tally = Tally {}
+    /// Comment commands that are understood.
+    commands: Tally = Tally {}
+    /// Screens whose visible text matches, in order.
+    text: Tally = Tally {}
+    /// Cells with something in them that match in position and style.
+    cells: Tally = Tally {}
+}
+
+/// The rows that have text, without the space around them.
+priv fn visible_text(f: bloodpoint.core.Frame) -> Vec<str> {
+    f.rows().map { row => row.trim() }.filter { row => !row.is_empty() }
+}
+
+/// True when a cell shows something other than the frame's own background.
+priv fn has_ink(f: bloodpoint.core.Frame, at: u64) -> bool {
+    f.cells[at].text != " " || f.background_at(at) != f.background
+}
+
+/// Adds one screen to the text and cell scores. Empty cells don't count unless one side has
+/// something there, so a blank screen scores nothing.
+pub fn Board.judge(mut b: Board, got: bloodpoint.core.Frame, want: bloodpoint.core.Frame) {
+    b.text.add(visible_text(got) == visible_text(want))
+    let same_size = got.size == want.size
+    for i in 0..want.cells.len() {
+        if has_ink(want, i) || same_size && has_ink(got, i) { b.cells.add(same_size && got.looks_like(want, i)) }
+    }
+}
+
+/// True when every cell and image matches.
+pub fn matches(got: bloodpoint.core.Frame, want: bloodpoint.core.Frame) -> bool {
+    first_difference(got, want).is_none() && placements(got) == placements(want)
+}
+
+priv fn placements(f: bloodpoint.core.Frame) -> Vec<bloodpoint.core.Placement> {
+    // An image that starts below the screen can't be seen, so where it is doesn't matter.
+    f.images.map { i => i.at }.filter { at => at.row < f.size.height }
+}
+
+/// Describes the first cell that looks different, with both rows, or `None` when all match.
+pub fn first_difference(got: bloodpoint.core.Frame, want: bloodpoint.core.Frame) -> Option<str> {
+    if got.size != want.size { return .Some("size: got ${got.size}, want ${want.size}") }
+    for i in 0..want.cells.len() {
+        if got.looks_like(want, i) { continue }
+        let row = i / want.size.width
+        let column = i % want.size.width
+        return .Some(std.text.join([
+            "row ${row}, column ${column}",
+            "  got  ${got.cells[i]} on ${got.background_at(i)}",
+            "  want ${want.cells[i]} on ${want.background_at(i)}",
+            "  got  |${got.rows()[row]}|",
+            "  want |${want.rows()[row]}|",
+        ], "\n"))
+    }
+    .None
+}
+
+/// The names of the scores that are lower than before.
+pub fn Board.drops(now: Board, best: Board) -> Vec<str> {
+    let pairs = [
+        ("cases", now.cases, best.cases),
+        ("commands", now.commands, best.commands),
+        ("text", now.text, best.text),
+        ("cells", now.cells, best.cells),
+    ]
+    let dropped: Vec<str> = []
+    for (name, a, b) in pairs { if a.points() < b.points() { dropped.push(name.clone()) } }
+    dropped
+}
+
+priv fn line(label: str, t: Tally) -> str {
+    let points = t.points()
+    let cents = points % 100
+    let pad = if cents < 10 { "0" } else { "" }
+    "${label}${points / 100}.${pad}${cents}%  (${t.matched} of ${t.total})\n"
+}
+
+pub fn Board.report(b: Board) -> str {
+    let out = ""
+    out.push(line("Their tests  ", b.cases))
+    out.push(line("Commands     ", b.commands))
+    out.push(line("Text         ", b.text))
+    out.push(line("Cells        ", b.cells))
+    out
+}

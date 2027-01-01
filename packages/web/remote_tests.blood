@@ -1,0 +1,89 @@
+namespace bloodpoint.web
+
+priv const HOST: str = "192.168.1.5:4000"
+
+priv fn status() -> Status {
+    Status { slide: 2, step: 0, slides: 9, steps: 1, title: "Three", notes: ["say <hi>"], next: "Four", seconds: 61, running: true }
+}
+
+priv fn gate() -> Gate {
+    let g = Gate { host: HOST }
+    g.invite("secret")
+    g
+}
+
+priv fn post(path: str, key: str, body: str) -> str {
+    "POST ${path} HTTP/1.1\r\nHost: ${HOST}\r\nOrigin: http://${HOST}\r\nX-Bloodpoint: ${key}\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+}
+
+priv fn paired() -> Gate {
+    let g = gate()
+    let _ = g.answer(post("/pair", "", "secret"), status(), "key")
+    g
+}
+
+priv fn is_refused(a: Answer) -> bool { a.bytes.starts_with("HTTP/1.1 4") && a.wish.is_none() && !a.paired && !a.bytes.contains("say") && !a.bytes.contains("key\"") }
+
+test "a code lets one phone in, once" {
+    let g = gate()
+    assert is_refused(g.answer(post("/state", "", ""), status(), "key"))
+    assert is_refused(g.answer(post("/pair", "", "wrong"), status(), "key"))
+    assert is_refused(g.answer(post("/pair", "", ""), status(), "key"))
+    let first = g.answer(post("/pair", "", "secret"), status(), "key")
+    assert first.paired && first.bytes.ends_with("\r\n\r\nkey")
+    assert is_refused(g.answer(post("/pair", "", "secret"), status(), "other"))
+    assert g.answer(post("/state", "key", ""), status(), "").bytes.contains("say \\u003chi") || g.answer(post("/state", "key", ""), status(), "").bytes.contains("say <hi>")
+    // A new code replaces the phone, so the old key is worthless.
+    g.invite("next")
+    assert g.answer(post("/pair", "", "next"), status(), "new key").paired
+    assert is_refused(g.answer(post("/tap", "key", "{\"what\":\"next\",\"slide\":2,\"step\":0}"), status(), ""))
+    // The first secret, and nothing at all, aren't keys.
+    for key in ["secret", "", "next"] { assert is_refused(g.answer(post("/state", key, ""), status(), "")) }
+}
+
+test "taps that arrive twice or late change nothing" {
+    let g = paired()
+    let tap = "{\"what\":\"next\",\"slide\":2,\"step\":0}"
+    assert g.answer(post("/tap", "key", tap), status(), "").wish == .Some(.Next)
+    let moved = status()
+    moved.slide = 3
+    let again = g.answer(post("/tap", "key", tap), moved, "")
+    assert again.wish == .None && again.bytes.starts_with("HTTP/1.1 200")
+    let stop = "{\"what\":\"timer\",\"slide\":2,\"step\":0,\"running\":true}"
+    assert g.answer(post("/tap", "key", stop), status(), "").wish == .Some(.Timer)
+    let stopped = status()
+    stopped.running = false
+    assert g.answer(post("/tap", "key", stop), stopped, "").wish == .None
+}
+
+test "other websites are refused" {
+    let g = paired()
+    let good = post("/tap", "key", "{\"what\":\"next\",\"slide\":2,\"step\":0}")
+    for (from, to) in [
+        ("Origin: http://${HOST}", "Origin: https://evil.example"), ("Origin: http://${HOST}", "Origin: null"), ("Origin: http://${HOST}\r\n", ""),
+        ("Host: ${HOST}", "Host: evil.example"), ("Host: ${HOST}\r\n", ""), ("Host: ${HOST}\r\n", "Host: ${HOST}\r\nHost: evil.example\r\n"),
+        ("POST", "GET"), ("POST", "OPTIONS"), ("POST", "PUT"), ("X-Bloodpoint: key\r\n", ""), ("X-Bloodpoint: key", "X-Bloodpoint: key\r\nX-Bloodpoint: key"),
+        ("/tap", "/other"), ("\"next\"", "\"quit\""), ("{", "["), ("HTTP/1.1", "a b"),
+    ] {
+        assert good.contains(from) && is_refused(g.answer(good.replace(from, to), status(), ""))
+    }
+    // Nothing invites other sites in, and nothing may frame the page.
+    let page = g.answer("GET / HTTP/1.1\r\nHost: ${HOST}\r\n\r\n", status(), "").bytes
+    assert page.contains("frame-ancestors 'none'") && !page.contains("Access-Control") && !page.contains("say <hi>") && !page.contains("secret\"")
+}
+
+test "requests arrive in pieces, and strange ones are refused" {
+    let whole = post("/state", "key", "abc")
+    for i in 0..whole.len() { assert arrived(whole[0..i].clone()) == .Part }
+    assert arrived(whole) == .All
+    assert arrived("GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n") == .Bad
+    assert arrived("GET / HTTP/1.1\r\nContent-Length: -1\r\n\r\n") == .Bad
+    assert arrived("GET / HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n") == .Bad
+    assert arrived(std.text.repeat("a", LONGEST_REQUEST + 1)) == .Bad
+}
+
+test "no request breaks the remote" (seed: u64, bytes: [u8; 300]) {
+    let g = paired()
+    let a = g.answer(std.text.from_utf8_lossy(bytes[0..]), status(), "new")
+    assert !a.paired && a.wish.is_none()
+}

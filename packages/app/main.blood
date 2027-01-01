@@ -1,0 +1,182 @@
+/// The `bloodpoint` program.
+namespace bloodpoint.app
+
+struct Stop { why: str }
+
+priv fn read_file(path: str) -> Option<str> needs { std.sys.Fs } fails { Stop } {
+    let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !there { return .None }
+    .Some(std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Stop { why: "could not read ${path}" }
+        std.Malformed { .. } => fail Stop { why: "${path} is not UTF-8" }
+    })
+}
+
+/// Where settings and themes are.
+priv fn config_folder() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if base.is_empty() { base = "${std.sys.Env.var("HOME") ?? ""}/.config" }
+    "${base}/bloodpoint"
+}
+
+priv fn read_settings(args: Args) -> Settings needs { std.sys.Fs, std.sys.Env } fails { Stop } {
+    let place = args.config ?? "${config_folder()}/config.yaml"
+    let .Some(text) = read_file(place)? else {
+        if args.config.is_some() { fail Stop { why: "there is no ${place}" } }
+        return Settings {}
+    }
+    Settings.parse(text) catch { BadSettings { why } => fail Stop { why: "${place}: ${why}" } }
+}
+
+/// The presenter's own themes: every YAML file in the `themes` folder.
+priv fn read_themes() -> Vec<(str, bloodpoint.core.Tree)> needs { std.sys.Fs, std.sys.Env } fails { Stop } {
+    let themes: Vec<(str, bloodpoint.core.Tree)> = []
+    let folder = "${config_folder()}/themes"
+    let files = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return themes }
+    for file in files {
+        if !file.name.ends_with(".yaml") { continue }
+        let path = "${folder}/${file.name}"
+        let text = read_file(path)? ?? ""
+        let tree = bloodpoint.core.Tree.parse(text) catch {
+            bloodpoint.core.BadYaml { line, why } => fail Stop { why: "${path}, line ${line}: ${why}" }
+        }
+        themes.push((file.name[0..file.name.len() - ".yaml".len()].clone(), tree))
+    }
+    themes
+}
+
+priv fn find_theme(name: str, themes: [(str, bloodpoint.core.Tree)]) -> bloodpoint.core.Tree fails { Stop } {
+    if bloodpoint.core.builtin_theme(name) is .Some(text) {
+        return bloodpoint.core.Tree.parse(text) catch { bloodpoint.core.BadYaml { why, .. } => fail Stop { why } }
+    }
+    for (known, tree) in themes { if known == name { return tree.clone() } }
+    fail Stop { why: "there is no theme '${name}'. See them with --list-themes" }
+}
+
+priv fn plan_for(path: str, args: Args) -> Plan needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Stop } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { fail Stop { why: "there is no ${path}" } }
+    let settings = read_settings(args)?
+    if args.transition is .Some(name) {
+        let animation = bloodpoint.core.Animation.named(name)
+        if animation.is_none() && name != "none" { fail Stop { why: "there is no transition '${name}'. See bloodpoint --help" } }
+        settings.transition = if settings.reduced_motion { .None } else { animation.map { move a => bloodpoint.core.Transition.usual(a) } }
+    }
+    let themes = read_themes()?
+    let options = settings.options.clone()
+    if args.run_code { options.enable_snippet_execution = true }
+    if args.replace_code { options.enable_snippet_execution_replace = true }
+    if args.check_code { options.validate_snippets = true }
+    let pair: Option<(bloodpoint.core.Tree, bloodpoint.core.Tree)> = .None
+    if args.theme.is_none() && settings.theme.is_none() {
+        if settings.dark_theme is .Some(dark) {
+            pair = .Some((find_theme(dark, themes)?, find_theme(settings.light_theme ?? "light", themes)?))
+        }
+    }
+    let theme = find_theme(args.theme ?? settings.theme ?? "dark", themes)?
+    let publishing = args.publish_notes || settings.publish_notes
+    let link: Option<Link> = .None
+    if args.action is .Notes(_) {
+        options.render_speaker_notes_only = true
+        publishing = true
+    }
+    // Bloodpoint's own window never runs code. It asks the talk to do it.
+    let presenter = args.action is .Presenter(_)
+    if presenter {
+        publishing = true
+        options.enable_snippet_execution = args.run_code || settings.options.enable_snippet_execution
+        options.enable_snippet_execution_replace = false
+        options.validate_snippets = false
+    }
+    if publishing {
+        link = .Some(Link.open(path, std.sys.Process.pid().to_u64()) catch {
+            std.sys.IoError { path: where, .. } => fail Stop { why: "could not share the place in ${where}" }
+        })
+    }
+    let bindings = bloodpoint.core.Bindings.new(settings.keys) catch { bloodpoint.core.BadKeys { why } => fail Stop { why } }
+    let watch = !args.presenting
+    let overflows = match settings.validate_overflows {
+        "always" => true,
+        "when_presenting" => args.presenting,
+        "when_developing" => !args.presenting,
+        _ => false,
+    }
+    let abilities = bloodpoint.term.Abilities {}
+    let protocol = args.protocol ?? settings.protocol
+    let find_protocol = false
+    match protocol {
+        "auto" => { find_protocol = true }
+        "kitty-local" | "kitty-remote" => { abilities.images = .Kitty }
+        "iterm2" | "iterm2-multipart" => { abilities.images = .Iterm2 }
+        "sixel" => { abilities.images = .Sixel }
+        "ascii-blocks" => { abilities.images = .Blocks }
+        other => fail Stop { why: "unknown image protocol '${other}'" },
+    }
+    let executors = settings.executors.clone()
+    Plan {
+        path: path.clone(),
+        setup: bloodpoint.core.Setup { options, theme, force_theme: args.theme.is_some(), executors, themes },
+        settings: move settings,
+        bindings,
+        abilities,
+        watch,
+        presenter,
+        validate_overflows: overflows || args.check_overflow,
+        link,
+        themes: pair,
+        find_protocol,
+    }
+}
+
+priv fn without_extension(path: str) -> str { if path.ends_with(".md") { path[0..path.len() - 3].clone() } else { path.clone() } }
+
+priv fn run() -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Random, pty.PtySys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup
+} fails { std.sys.IoError } {
+    let words = std.os.args()
+    try {
+        let args = Args.parse(words) catch { BadArgs { why } => fail Stop { why: "${why}. See bloodpoint --help" } }
+        match args.action {
+            .Help => std.sys.Stdio.write_out(HELP)?,
+            .Version => std.sys.Stdio.write_out("bloodpoint ${VERSION}\n")?,
+            .ListThemes => {
+                let names: Vec<str> = []
+                for name in bloodpoint.core.THEME_NAMES { names.push(name.clone()) }
+                for (name, _) in read_themes()? { names.push(name.clone()) }
+                std.sys.Stdio.write_out("${std.text.join(names, "\n")}\n")?
+            }
+            .ExportHtml(path) => {
+                let out = args.output ?? "${without_extension(path)}.html"
+                for warning in export_html(plan_for(path, args)?, out)? { std.sys.Stdio.eprintln("bloodpoint: ${warning}") }
+                std.sys.Stdio.write_out("${out}\n")?
+            }
+            .ExportPdf(path) => {
+                let out = args.output ?? "${without_extension(path)}.pdf"
+                for warning in export_pdf(plan_for(path, args)?, out)? { std.sys.Stdio.eprintln("bloodpoint: ${warning}") }
+                std.sys.Stdio.write_out("${out}\n")?
+            }
+            .Check(path) => {
+                let problems = check(plan_for(path, args)?, args.size)?
+                for problem in problems { std.sys.Stdio.write_out("${problem}\n")? }
+                if !problems.is_empty() { return 1 }
+                std.sys.Stdio.write_out("No problems found.\n")?
+            }
+            .Present(path) | .Notes(path) | .Presenter(path) => {
+                let plan = plan_for(path, args)?
+                let remotes: Vec<Remote> = if args.remote { [Remote.open(args.remote_address)?] } else { [] }
+                if present(plan, move remotes) is .Some(why) { fail Stop { why } }
+            }
+        }
+    } catch {
+        Stop { why } => {
+            std.sys.Stdio.eprintln("bloodpoint: ${why}")
+            return 1
+        }
+        e => fail e,
+    }
+    if words.is_empty() { 2 } else { 0 }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, pty.PtySys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } { run()? }
+}

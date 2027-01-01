@@ -1,0 +1,255 @@
+/// Makes QR codes for short texts such as addresses.
+namespace bloodpoint.core
+
+/// A square of dark and light modules, row by row.
+pub struct Qr { width: u64, dark: Vec<bool> }
+
+/// Versions 1 to 6 with error correction level M, where all blocks have the same length:
+/// how many bytes of text fit, blocks, bytes per block, and how many of those correct errors.
+priv const VERSIONS: [(u64, u64, u64, u64); 6] = [(14, 1, 26, 10), (26, 1, 44, 16), (42, 1, 70, 26), (62, 2, 50, 18), (84, 2, 67, 24), (106, 4, 43, 16)]
+
+/// A code with this text, or `None` when it is longer than 106 bytes.
+pub fn Qr.new(text: str) -> Option<Qr> {
+    for i in 0..VERSIONS.len() {
+        let (room, blocks, block, correction) = VERSIONS[i]
+        if text.len() > room { continue }
+        let bits = code_bits(codewords(text, blocks, block, correction))
+        let best: Option<Qr> = .None
+        let least = std.u64.MAX
+        for mask in 0..8u64 {
+            let qr = Qr.place(i + 1, bits, mask)
+            let penalty = qr.penalty()
+            if penalty < least {
+                least = penalty
+                best = .Some(qr)
+            }
+        }
+        return best
+    }
+    .None
+}
+
+pub fn Qr.at(q: Qr, row: u64, column: u64) -> bool { q.dark[row * q.width + column] }
+
+/// The text and its padding in blocks, each with error correction, interleaved.
+priv fn codewords(text: str, blocks: u64, block: u64, correction: u64) -> Vec<u8> {
+    let data_len = blocks * (block - correction)
+    // Mode 0100 (bytes), 8 bits of length, the bytes, and 0000 to end it.
+    let nibbles: Vec<u64> = [4, text.len() / 16, text.len() % 16]
+    for i in 0..text.len() {
+        nibbles.push(text.byte(i).to_u64() / 16)
+        nibbles.push(text.byte(i).to_u64() % 16)
+    }
+    nibbles.push(0)
+    let data: Vec<u8> = []
+    for i in 0..nibbles.len() / 2 { data.push((nibbles[i * 2] * 16 + nibbles[i * 2 + 1]).to_u8()) }
+    let padding = false
+    while data.len() < data_len {
+        data.push(if padding { 0x11 } else { 0xec })
+        padding = !padding
+    }
+    let each = block - correction
+    let extra = blocks_of(data, blocks, each, correction)
+    let out: Vec<u8> = []
+    for i in 0..each { for b in 0..blocks { out.push(data[b * each + i]) } }
+    for i in 0..correction { for b in 0..blocks { out.push(extra[b][i]) } }
+    out
+}
+
+priv fn blocks_of(data: [u8], blocks: u64, each: u64, correction: u64) -> Vec<Vec<u8>> {
+    let generator = generator_of(correction)
+    let out: Vec<Vec<u8>> = []
+    for b in 0..blocks {
+        // The remainder of dividing the block by the generator.
+        let rest: Vec<u8> = Vec.filled(correction, 0)
+        for i in 0..each {
+            let factor = data[b * each + i] ^ rest[0]
+            for j in 0..correction - 1 { rest[j] = rest[j + 1] ^ product(generator[j], factor) }
+            rest[correction - 1] = product(generator[correction - 1], factor)
+        }
+        out.push(rest)
+    }
+    out
+}
+
+/// (x + 1)(x + 2)(x + 4)..., without its first term.
+priv fn generator_of(degree: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(degree, 0)
+    out[degree - 1] = 1
+    let root: u8 = 1
+    for _ in 0..degree {
+        for j in 0..degree {
+            out[j] = product(out[j], root)
+            if j + 1 < degree { out[j] = out[j] ^ out[j + 1] }
+        }
+        root = product(root, 2)
+    }
+    out
+}
+
+/// Multiplies in the field that QR codes use, modulo 0x11d.
+priv fn product(a: u8, b: u8) -> u8 {
+    let out: u64 = 0
+    for bit in 0..8u64 {
+        out = out * 2 ^ (if out >= 128 { 0x11d } else { 0 })
+        if (b.to_u64() >> (7 - bit)) & 1 == 1 { out = out ^ a.to_u64() }
+    }
+    out.to_u8()
+}
+
+priv fn code_bits(words: [u8]) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for word in words { for bit in 0..8u64 { out.push((word.to_u64() >> (7 - bit)) & 1 == 1) } }
+    out
+}
+
+/// Puts everything on the square.
+priv fn Qr.place(version: u64, bits: [bool], mask: u64) -> Qr {
+    let width = 17 + 4 * version
+    let q = Qr { width, dark: Vec.filled(width * width, false) }
+    let fixed: Vec<bool> = Vec.filled(width * width, false)
+    // Dashed lines between the corners.
+    for i in 0..width {
+        q.set(mut fixed, 6, i, i % 2 == 0)
+        q.set(mut fixed, i, 6, i % 2 == 0)
+    }
+    // Three large squares with a light edge.
+    for (top, left) in [(0u64, 0u64), (0, width - 7), (width - 7, 0)] {
+        for y in 0..9u64 {
+            for x in 0..9u64 {
+                let (row, column) = (top + y, left + x)
+                if row == 0 || column == 0 || row > width || column > width { continue }
+                let (dy, dx) = (away(y, 4), away(x, 4))
+                let ring = std.num.max(dy, dx)
+                q.set(mut fixed, row - 1, column - 1, ring != 2 && ring != 4)
+            }
+        }
+    }
+    // One small square.
+    if version > 1 {
+        let middle = width - 7
+        for y in 0..5u64 { for x in 0..5u64 { q.set(mut fixed, middle + y - 2, middle + x - 2, std.num.max(away(y, 2), away(x, 2)) != 1) } }
+    }
+    q.format(mut fixed, mask)
+
+    let next: u64 = 0
+    let up = true
+    let right = width - 1
+    while right > 0 {
+        if right == 6 { right -= 1 }
+        for i in 0..width {
+            let row = if up { width - 1 - i } else { i }
+            for column in [right, right - 1] {
+                let at = row * width + column
+                if fixed[at] { continue }
+                let bit = next < bits.len() && bits[next]
+                next += 1
+                q.dark[at] = bit != flips(mask, row, column)
+            }
+        }
+        up = !up
+        if right < 2 { break }
+        right -= 2
+    }
+    q
+}
+
+priv fn away(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+priv fn Qr.set(mut q: Qr, mut fixed: Vec<bool>, row: u64, column: u64, dark: bool) {
+    q.dark[row * q.width + column] = dark
+    fixed[row * q.width + column] = true
+}
+
+priv fn flips(mask: u64, y: u64, x: u64) -> bool {
+    match mask {
+        0 => (y + x) % 2 == 0,
+        1 => y % 2 == 0,
+        2 => x % 3 == 0,
+        3 => (y + x) % 3 == 0,
+        4 => (y / 2 + x / 3) % 2 == 0,
+        5 => y * x % 2 + y * x % 3 == 0,
+        6 => (y * x % 2 + y * x % 3) % 2 == 0,
+        _ => ((y + x) % 2 + y * x % 3) % 2 == 0,
+    }
+}
+
+/// Which mask was used, twice, with error correction of its own. Level M is 00.
+priv fn Qr.format(mut q: Qr, mut fixed: Vec<bool>, mask: u64) {
+    let rest = mask
+    for _ in 0..10u64 { rest = rest * 2 ^ (if rest >= 512 { 0x537 } else { 0 }) }
+    let bits = (mask * 1024 + rest) ^ 0x5412
+    let w = q.width
+    for i in 0..15u64 {
+        let dark = (bits >> i) & 1 == 1
+        // Around the square at the top left.
+        let (row, column) = if i < 6 { (i, 8u64) } else if i < 8 { (i + 1, 8u64) } else if i == 8 { (8u64, 7u64) } else { (8u64, 14 - i) }
+        q.set(mut fixed, row, column, dark)
+        // Split over the other two.
+        if i < 8 { q.set(mut fixed, 8, w - 1 - i, dark) } else { q.set(mut fixed, w - 15 + i, 8, dark) }
+    }
+    q.set(mut fixed, w - 8, 8, true)
+}
+
+/// How hard the code is to read, by the rules of the standard.
+priv fn Qr.penalty(q: Qr) -> u64 {
+    let out: u64 = 0
+    let dark: u64 = 0
+    for turned in [false, true] {
+        for a in 0..q.width {
+            let run: u64 = 0
+            let last = false
+            let recent: u64 = 0
+            for b in 0..q.width {
+                let on = if turned { q.at(b, a) } else { q.at(a, b) }
+                if on && !turned { dark += 1 }
+                if b > 0 && on == last { run += 1 } else { run = 1 }
+                last = on
+                // More than five of the same in a line.
+                if run == 5 { out += 3 } else if run > 5 { out += 1 }
+                // Something that looks like the large squares.
+                recent = (recent * 2 + if on { 1u64 } else { 0u64 }) % 2048
+                if b >= 10 && (recent == 0b10111010000 || recent == 0b00001011101) { out += 40 }
+            }
+        }
+    }
+    for y in 1..q.width {
+        for x in 1..q.width {
+            let on = q.at(y, x)
+            if on == q.at(y - 1, x) && on == q.at(y, x - 1) && on == q.at(y - 1, x - 1) { out += 3 }
+        }
+    }
+    out + away(dark * 100 / (q.width * q.width), 50) / 5 * 10
+}
+
+/// Draws the code in the middle of a frame, with a line below it. Returns whether there was room.
+pub fn Frame.show_qr(mut f: Frame, q: Qr, caption: str) -> bool {
+    // Readers need a light edge. Two modules go in one cell, above each other.
+    let edge: u64 = 3
+    let side = q.width + 2 * edge
+    let rows = (side + 1) / 2
+    let width = std.num.max(side, std.text.str_width(caption) + 2)
+    if width > f.size.width || rows + 1 > f.size.height { return false }
+    let top = (f.size.height - rows - 1) / 2
+    let left = (f.size.width - width) / 2
+    let black: Color = .Rgb { r: 0, g: 0, b: 0 }
+    let white: Color = .Rgb { r: 255, g: 255, b: 255 }
+    f.images.clear()
+    for y in 0..rows + 1 {
+        for x in 0..width { f.cells[(top + y) * f.size.width + left + x] = Cell { text: " ", style: Style { fg: .Some(black), bg: .Some(white) } } }
+    }
+    let shift = (width - side) / 2
+    for y in 0..rows {
+        for x in 0..side {
+            let dark = [false, false]
+            for half in 0..2u64 {
+                let row = y * 2 + half
+                if row >= edge && row < edge + q.width && x >= edge && x < edge + q.width { dark[half] = q.at(row - edge, x - edge) }
+            }
+            let style = Style { fg: .Some(if dark[0] { black } else { white }), bg: .Some(if dark[1] { black } else { white }) }
+            f.cells[(top + y) * f.size.width + left + shift + x] = Cell { text: "▀", style }
+        }
+    }
+    f.write(top + rows, left + (width - std.text.str_width(caption)) / 2, caption, Style { fg: .Some(black), bg: .Some(white), bold: true })
+    true
+}

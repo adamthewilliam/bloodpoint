@@ -1,0 +1,38 @@
+namespace bloodpoint.app
+
+test "two windows stay in step, whoever leads" (seed: u64, mut random: std.Tape) {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        std.sys.Fs.make_dir_all("/run")?
+        let path = "/run/place.json"
+        let links = [Link { path: path.clone(), writer: 1 }, Link { path: path.clone(), writer: 2 }]
+        let at = [bloodpoint.core.At {}, bloodpoint.core.At {}]
+        for _ in 0..1000u64 {
+            let who = random.pick(2)
+            at[who] = bloodpoint.core.At { slide: random.pick(9), step: random.pick(4) }
+            links[who].send(Place { slide: at[who].slide, step: at[who].step })?
+            for i in 0..2u64 { if links[i].receive() is .Some(place) { at[i] = bloodpoint.core.At { slide: place.slide, step: place.step } } }
+            assert at[0] == at[1]
+        }
+        // A window that opens later knows where the talk is at once.
+        let late = Link { path, writer: 3 }
+        assert late.receive().map { move p => p.slide } == .Some(at[0].slide)
+        assert late.receive() == .None
+    }
+}
+
+test "the time starts with the first move, stops, and goes on" {
+    let timer = Timer {}
+    assert timer.passed(5000) == 0
+    timer.begin(5000)
+    timer.begin(9000)
+    assert timer.passed(65000) == 60000
+    timer.toggle(65000)
+    assert timer.passed(99000) == 60000
+    // Moving on doesn't start a stopped timer.
+    timer.begin(99000)
+    assert timer.passed(100000) == 60000
+    timer.toggle(100000)
+    assert timer.passed(101000) == 61000
+    // The computer's clock can be set back.
+    assert timer.passed(50) == 60000
+}

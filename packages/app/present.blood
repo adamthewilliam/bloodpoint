@@ -1,0 +1,666 @@
+/// Presents a deck: draws it, waits for something to happen, and draws again.
+namespace bloodpoint.app
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv const SCROLL_ROWS: u64 = 3
+
+/// How often to look for changed files, new output, and the other window.
+priv const FILE_CHECK_NS: u64 = 200_000_000
+priv const RUN_CHECK_NS: u64 = 30_000_000
+priv const LINK_CHECK_NS: u64 = 40_000_000
+
+/// Everything that is decided before presenting starts.
+pub struct Plan {
+    path: str
+    setup: bloodpoint.core.Setup
+    settings: Settings
+    bindings: bloodpoint.core.Bindings
+    abilities: bloodpoint.term.Abilities
+    /// Reload when a file changes.
+    watch: bool
+    /// Show the presenter's own view, and never run code here.
+    presenter: bool
+    validate_overflows: bool
+    link: Option<Link>
+    /// A theme for dark and one for light terminals, when the settings ask to match it.
+    themes: Option<(bloodpoint.core.Tree, bloodpoint.core.Tree)>
+    /// Whether to find out how to show images.
+    find_protocol: bool
+}
+
+/// Shows the first code block that was checked and didn't do what it should.
+priv fn Stage.check_code(mut s: Stage) {
+    let .Some(talk) = s.talk else { return }
+    for i in 0..talk.runs.len() {
+        let run: view bloodpoint.core.Run = talk.runs[i]
+        let status = s.runner.states[i].status
+        if run.kind != .Validate || status == .NotStarted || status == .Running { continue }
+        if (status == .Failure) == run.should_fail { continue }
+        let output = ""
+        for line in s.runner.states[i].lines {
+            for piece in line { output.push(piece.text) }
+            output.push("\n")
+        }
+        let what = if run.should_fail { "This code should fail, but it works." } else { "This code fails:" }
+        s.problem = .Some("${s.plan.path}, line ${run.line}\n\n${what}\n${output}")
+        return
+    }
+}
+
+/// Uses what the terminal can do.
+priv fn Plan.adapt(mut p: Plan, answers: bloodpoint.term.Answers) needs { std.sys.Env } {
+    p.abilities.font_sizes = answers.font_sizes
+    p.abilities.small_text = answers.small_text
+    p.setup.options.font_size_supported = answers.font_sizes
+    let program = std.sys.Env.var("TERM_PROGRAM") ?? ""
+    // Terminal.app got more than 256 colors only recently, and says so when it has them.
+    p.abilities.true_color = program != "Apple_Terminal" || std.sys.Env.var("COLORTERM").is_some()
+    if p.themes is .Some((dark, light)) { p.setup.theme = if answers.light ?? false { light.clone() } else { dark.clone() } }
+    if !p.find_protocol { return }
+    p.abilities.images = if answers.kitty { .Kitty } else if program == "iTerm.app" || program == "WezTerm" || program == "mintty" { .Iterm2 }
+        else if answers.sixel { .Sixel } else { .Blocks }
+}
+
+priv struct Stage {
+    plan: Plan
+    talk: Option<bloodpoint.core.Talk>
+    /// What is wrong with the deck as it is now.
+    problem: Option<str>
+    session: bloodpoint.core.Session
+    runner: bloodpoint.runner.Runner
+    gallery: Gallery
+    screen: bloodpoint.core.Screen
+    /// What the terminal shows, and which moment of each image.
+    painted: Option<bloodpoint.core.Frame>
+    painted_moments: Vec<u64>
+    pressed: Vec<bloodpoint.core.Press>
+    /// When each file was last changed.
+    stamps: Vec<(str, i64)>
+    next_file_check: u64
+    /// When a GIF has to move on.
+    next_moment: Option<u64>
+    /// How many rows are scrolled out of the way.
+    scroll: u64
+    timer: Timer
+    /// How often a presenter window asked for the code to run, and whether we still have to.
+    runs: u64
+    must_run: bool
+    clock: str
+    /// Nothing, or the server for a phone.
+    remotes: Vec<Remote>
+    /// The code that lets a phone in, while it is on the screen.
+    code: Option<bloodpoint.core.Qr>
+}
+
+/// Milliseconds since 1970.
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000).to_u64() }
+
+/// The local time, such as `14:05`.
+priv fn clock() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) catch { std.sys.IoError { .. } => return "" }
+    std.time.format_civil(std.time.at_offset(now, offset), "%H:%M")
+}
+
+/// What the loop does after a command.
+@derive(Copy, Eq)
+priv enum Then { Continue, Quit, Suspend, Handover(u64) }
+
+priv fn screen_of(size: terminal.Winsize) -> bloodpoint.core.Screen {
+    let cells = bloodpoint.core.Size { width: std.num.max(size.ws_col, 1).to_u64(), height: std.num.max(size.ws_row, 1).to_u64() }
+    // Some terminals don't know their size in pixels.
+    if size.ws_xpixel == 0 || size.ws_ypixel == 0 { return bloodpoint.core.Screen.new(cells) }
+    bloodpoint.core.Screen { size: cells, pixel_width: size.ws_xpixel.to_u64(), pixel_height: size.ws_ypixel.to_u64() }
+}
+
+// --- The deck -----------------------------------------------------------------------------------
+
+/// The part of the screen that slides may use.
+priv fn Stage.slide_screen(s: Stage) -> bloodpoint.core.Screen {
+    let full = s.screen
+    let size = bloodpoint.core.Size {
+        width: std.num.min(full.size.width, std.num.max(s.plan.settings.max_columns, 1)),
+        height: std.num.min(full.size.height, std.num.max(s.plan.settings.max_rows, 1)),
+    }
+    bloodpoint.core.Screen {
+        size,
+        pixel_width: full.pixel_width * size.width / full.size.width,
+        pixel_height: full.pixel_height * size.height / full.size.height,
+    }
+}
+
+priv fn stamp(path: str) -> i64 needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return 0 }
+    stat.modified.ns
+}
+
+/// Reads the deck. When it can't, the last good version stays and `problem` says why.
+priv fn Stage.load(mut s: Stage) needs { std.sys.Fs, std.sys.Process, std.sys.Env, pty.PtySys, std.os.Libc } {
+    let result = try {
+        provide { bloodpoint.runner.Files.Disk } { bloodpoint.core.Talk.open(s.plan.path, s.plan.setup)? }
+    }
+    match result {
+        .Err(e) => {
+            let file = if e.file.is_empty() { s.plan.path.clone() } else { e.file.clone() }
+            s.problem = .Some("${file}, line ${e.line}\n\n${e.why}")
+            // The file with the mistake may be new to us, so watch it for the fix.
+            if !(s.stamps.any { known => known.0 == file }) { s.stamps.push((file, stamp(file))) }
+            for i in 0..s.stamps.len() { s.stamps[i].1 = stamp(s.stamps[i].0) }
+        }
+        .Ok(talk) => {
+            s.problem = .None
+            s.stamps = talk.files.map { f => (f.clone(), 0) }
+            for i in 0..s.stamps.len() { s.stamps[i].1 = stamp(s.stamps[i].0) }
+            if s.talk is .Some(old) { if old.first_change(talk) is .Some(at) { s.session.at = at } }
+            s.session.keep_place(talk)
+            let folder = bloodpoint.core.folder(s.plan.path)
+            let runner = std.mem.replace(mut s.runner, bloodpoint.runner.Runner.new(talk.runs.len(), folder))
+            let _ = runner.close()
+            s.gallery = Gallery.new(std.perf.now_ns())
+            s.gallery.update(talk)
+            for i in 0..talk.runs.len() { if talk.runs[i].automatic && !s.plan.presenter { s.runner.start(i, talk.runs[i], s.terminal_size(i)) } }
+            s.talk = .Some(talk)
+            if s.plan.validate_overflows { s.check_overflow() }
+        }
+    }
+}
+
+priv fn Stage.check_overflow(mut s: Stage) {
+    let .Some(talk) = s.talk else { return }
+    if talk.overflows(s.slide_screen()) is .Some((slide, rows)) {
+        s.problem = .Some("slide ${slide + 1} doesn't fit: ${rows} more rows are needed")
+    }
+}
+
+/// How large the terminal of a run is on the screen as it is now.
+priv fn Stage.terminal_size(s: Stage, run: u64) -> bloodpoint.core.Size {
+    if s.painted is .Some(frame) {
+        for t in frame.terminals { if t.run == run { return bloodpoint.core.Size { width: t.columns, height: t.rows } } }
+    }
+    let size = bloodpoint.core.Size { width: 80, height: 24 }
+    if s.talk is .Some(talk) {
+        if talk.runs[run].pty is .Some(pty) { size = bloodpoint.core.Size { width: pty.columns ?? 80, height: pty.rows ?? 24 } }
+    }
+    size
+}
+
+// --- Drawing ------------------------------------------------------------------------------------
+
+/// The slide as it should look now, on the whole screen.
+priv fn Stage.frame(s: Stage) -> bloodpoint.core.Frame needs { std.sys.Clock } {
+    let plain = s.problem.is_none() && s.session.box == .None
+    if s.plan.presenter && plain {
+        if s.talk is .Some(talk) {
+            let view = bloodpoint.core.PresenterView {
+                seconds: s.timer.passed(wall_ms()) / 1000,
+                running: s.timer.since_ms > 0 || s.timer.passed_ms == 0,
+                clock: s.clock.clone(),
+                scroll: s.scroll,
+            }
+            return talk.presenter(s.session.at, s.screen.size, s.runner.states, view)
+        }
+    }
+    let screen = s.slide_screen()
+    let inner = bloodpoint.core.Frame.blank(screen.size)
+    let look = bloodpoint.core.Style {}
+    if s.talk is .Some(talk) {
+        look = talk.theme.modal
+        let over = s.session.box_ops(talk, screen, s.plan.settings.keys)
+        if s.problem is .Some(why) { over = bloodpoint.core.message_box("Error", why, look, screen) }
+        if s.plan.presenter && s.session.box == .Keys && s.problem.is_none() {
+            let keys = s.plan.settings.keys.rows()
+            keys.append_cloned(s.plan.settings.keys.presenter_rows())
+            over = talk.key_list(keys)
+        }
+        inner = try {
+            if plain && s.scroll > 0 { talk.draw_scrolled(s.session.at, screen, s.scroll, s.runner.states)? } else {
+                talk.draw(s.session.at, screen, over, s.runner.states)?
+            }
+        } catch { bloodpoint.core.TooSmall { why } => message(why, look, screen) }
+    } else if s.problem is .Some(why) {
+        inner = message(why, look, screen)
+    }
+    inner.inside(s.screen.size, s.plan.settings.columns_align, s.plan.settings.rows_align)
+}
+
+priv fn message(why: str, look: bloodpoint.core.Style, screen: bloodpoint.core.Screen) -> bloodpoint.core.Frame {
+    let ops = bloodpoint.core.message_box("Error", why, look, screen)
+    bloodpoint.core.layout(ops, bloodpoint.core.Assets {}, screen) catch {
+        bloodpoint.core.TooSmall { .. } => bloodpoint.core.Frame.blank(screen.size),
+    }
+}
+
+/// Bytes that bring the terminal up to date.
+priv fn Stage.paint(mut s: Stage, frame: bloodpoint.core.Frame) -> str {
+    let now = std.perf.now_ns()
+    let (moments, next) = s.gallery.moments(frame, now)
+    s.next_moment = if next is .Some(ns) { .Some(now + ns) } else { .None }
+    let abilities = s.plan.abilities
+    let shown = frame.clone()
+    if abilities.images == .Blocks {
+        s.gallery.blocks(mut shown, moments)
+        shown.images.clear()
+    }
+    let same_images = moments == s.painted_moments
+    if s.painted is .Some(old) { same_images = same_images && old.images == shown.images } else { same_images = false }
+    let out = ""
+    if abilities.images == .Kitty {
+        let cleared = bloodpoint.term.needs_clear(shown, s.painted)
+        out = bloodpoint.term.draw(shown, s.painted, abilities, "")
+        if !same_images || cleared {
+            let had_images = !s.painted_moments.is_empty()
+            if had_images { out.push(bloodpoint.term.kitty_clear()) }
+            out.push(s.gallery.kitty(shown, moments, s.screen))
+        }
+    } else if same_images || shown.images.is_empty() && s.painted_moments.is_empty() {
+        let backdrop = if bloodpoint.term.needs_clear(shown, s.painted) { s.gallery.stamped(shown, moments, s.screen, abilities.images) } else { "" }
+        out = bloodpoint.term.draw(shown, s.painted, abilities, backdrop)
+    } else {
+        // These images are part of the text, so changing one means drawing everything.
+        out = bloodpoint.term.draw(shown, .None, abilities, s.gallery.stamped(shown, moments, s.screen, abilities.images))
+    }
+    s.painted_moments = if shown.images.is_empty() { [] } else { moments }
+    s.painted = .Some(shown)
+    if out.is_empty() { return out }
+    // The terminal shows it all at once, so nothing flickers.
+    let progress = ""
+    if s.plan.settings.show_progress {
+        if s.talk is .Some(talk) { progress = "\u{1b}]9;4;1;${(s.session.at.slide + 1) * 100 / talk.slides.len()}\u{1b}\\" }
+    }
+    "\u{1b}[?2026h\u{1b}[?25l${out}${progress}\u{1b}[?2026l"
+}
+
+/// Plays the transition from what is on screen to the current slide. Any key ends it early.
+priv fn Stage.animate(
+    mut s: Stage,
+    mut host: terminal.Host,
+    back: bool,
+) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Clock } {
+    if s.plan.presenter { return }
+    let .Some(transition) = s.plan.settings.transition else { return }
+    let .Some(from) = s.painted.clone() else { return }
+    let to = s.frame()
+    let (moments, _) = s.gallery.moments(to, std.perf.now_ns())
+    // Kitty can show any piece of an image it has, so there they stay sharp. A fade would need too
+    // many pieces, and other terminals would need the whole image again for every step.
+    let sharp = s.plan.abilities.images == .Kitty && transition.animation != .Fade
+    let old: Vec<Held> = []
+    let new: Vec<Held> = []
+    if sharp {
+        let (held, _) = s.gallery.hold(from, s.painted_moments, s.screen)
+        let (coming, sent) = s.gallery.hold(to, moments, s.screen)
+        old = held
+        new = coming
+        if !sent.is_empty() && !host.write(std.bytes.of_str(sent)) { return }
+    } else {
+        s.gallery.blocks(mut to, moments)
+        if !from.images.is_empty() {
+            s.gallery.blocks(mut from, s.painted_moments)
+            if s.plan.abilities.images == .Kitty { let _ = host.write(std.bytes.of_str(bloodpoint.term.kitty_clear())) }
+        }
+    }
+    to.images.clear()
+    from.images.clear()
+    let pictures = !old.is_empty() || !new.is_empty()
+    let started = std.perf.now_ns()
+    let steps = transition.frames
+    let total = transition.duration_ms * 1_000_000
+    for step in 1..steps {
+        // Skip steps instead of falling behind on slow terminals.
+        let due = started + total * step / steps
+        let now = std.perf.now_ns()
+        if now > due + total / steps { continue }
+        if now < due { std.sys.Clock.sleep(std.time.nanos(due - now)) }
+        if std.os.term_poll(0, std.os.POLLIN, 0) > 0 { break }
+        let next = transition.frame(from, to, step, steps, back, started)
+        let out = bloodpoint.term.draw(next, s.painted, s.plan.abilities, "")
+        if pictures {
+            let origins = transition.origins(from, to, step, steps, back, started)
+            out.push(bloodpoint.term.kitty_clear())
+            for (held, is_new) in [(old.view_of(), false), (new.view_of(), true)] {
+                for h in held {
+                    for piece in bloodpoint.term.pieces(origins, next.size, h.shown.at, is_new) {
+                        out.push(bloodpoint.term.kitty_piece(h.id, piece, h.shown.at, h.part))
+                    }
+                }
+            }
+        }
+        s.painted = .Some(next)
+        // Not empty while pieces are on the screen, so that they are cleared afterwards.
+        s.painted_moments = if pictures { [0] } else { [] }
+        if !host.write(std.bytes.of_str("\u{1b}[?2026h${out}\u{1b}[?2026l")) { return }
+    }
+}
+
+// --- Commands -----------------------------------------------------------------------------------
+
+priv fn Stage.obey(
+    mut s: Stage,
+    mut host: terminal.Host,
+    command: bloodpoint.core.Command,
+) -> Then needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, pty.PtySys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup
+} {
+    match command {
+        .Exit => return .Quit,
+        .Suspend => return .Suspend,
+        .Reload => {
+            if s.plan.watch { s.load() }
+            return .Continue
+        }
+        .ToggleGrid => {
+            s.plan.setup.options.layout_grid = !s.plan.setup.options.layout_grid
+            s.load()
+            return .Continue
+        }
+        .StopCode => {
+            let _ = s.runner.stop()
+            return .Continue
+        }
+        _ => {}
+    }
+    let .Some(talk) = s.talk else { return .Continue }
+    if s.problem.is_some() && s.problem_blocks() { return .Continue }
+    match command {
+        .ScrollDown => {
+            let hidden = if s.plan.presenter { talk.hidden_notes(s.session.at, s.screen.size) } else {
+                talk.hidden_rows(s.session.at, s.slide_screen(), s.runner.states) catch { bloodpoint.core.TooSmall { .. } => 0 }
+            }
+            s.scroll = std.num.min(s.scroll + SCROLL_ROWS, hidden)
+            return .Continue
+        }
+        .ScrollUp => {
+            s.scroll -= std.num.min(s.scroll, SCROLL_ROWS)
+            return .Continue
+        }
+        .PauseTimer => {
+            s.timer.toggle(wall_ms())
+            s.publish(false)
+            return .Continue
+        }
+        .ResetTimer => {
+            s.timer = Timer {}
+            s.publish(false)
+            return .Continue
+        }
+        _ => {}
+    }
+    if command == .RunCode && s.plan.presenter {
+        s.runs += 1
+        s.publish(false)
+        return .Continue
+    }
+    if command == .RunCode {
+        for i in talk.runs_at(s.session.at) {
+            if talk.runs[i].automatic || s.runner.states[i].status != .NotStarted { continue }
+            if talk.runs[i].kind == .Handover { return .Handover(i) }
+            s.runner.start(i, talk.runs[i], s.terminal_size(i))
+        }
+        return .Continue
+    }
+    let change = s.session.act(talk, command)
+    if change == .Forward || change == .Back { s.animate(mut host, change == .Back) }
+    .Continue
+}
+
+/// A mistake in the deck has to be fixed first. The old slides are only there as a background.
+priv fn Stage.problem_blocks(s: Stage) -> bool { s.problem.is_some() }
+
+priv fn Stage.publish(mut s: Stage, ended: bool) needs { std.sys.Fs } {
+    if s.plan.link is .Some(link) {
+        let next = link.clone()
+        let _ = next.tell(Place { slide: s.session.at.slide, step: s.session.at.step, timer: s.timer, runs: s.runs, ended })
+        s.plan.link = .Some(next)
+    }
+}
+
+/// Follows the other window. Returns whether the talk was ended there.
+priv fn Stage.follow(mut s: Stage) -> bool needs { std.sys.Fs } {
+    let .Some(link) = s.plan.link else { return false }
+    let next = link.clone()
+    let news = next.receive()
+    s.plan.link = .Some(next)
+    let .Some(place) = news else { return false }
+    if place.ended { return true }
+    s.timer = place.timer
+    s.must_run = place.runs > s.runs && !s.plan.presenter
+    s.runs = place.runs
+    s.session.at = bloodpoint.core.At { slide: place.slide, step: place.step }
+    if s.talk is .Some(talk) { s.session.keep_place(talk) }
+    false
+}
+
+/// When something other than a key could need attention.
+priv fn Stage.next_wake(s: Stage, now: u64) -> u64 {
+    let at = now + SECOND
+    if s.plan.watch { at = std.num.min(at, std.num.max(s.next_file_check, now)) }
+    if s.runner.is_busy() { at = std.num.min(at, now + RUN_CHECK_NS) }
+    if !s.remotes.is_empty() { at = std.num.min(at, now + LINK_CHECK_NS) }
+    if s.plan.link.is_some() { at = std.num.min(at, now + LINK_CHECK_NS) }
+    if s.next_moment is .Some(moment) { at = std.num.min(at, std.num.max(moment, now + 1)) }
+    at
+}
+
+/// Shows a new code for a phone. Earlier ones stop working.
+priv fn Stage.invite(mut s: Stage) needs { std.sys.Random } {
+    if s.remotes.is_empty() { return }
+    let address = s.remotes[0].invite() catch { std.os.Errno { .. } => {
+        s.problem = .Some("this computer has no random numbers to make a code with")
+        return
+    } }
+    s.code = bloodpoint.core.Qr.new(address)
+}
+
+/// Takes the code off the screen, after which it doesn't work anymore.
+priv fn Stage.hide_code(mut s: Stage) {
+    if s.code.is_none() { return }
+    s.code = .None
+    s.remotes[0].uninvite()
+}
+
+priv fn Stage.status(s: Stage) -> bloodpoint.web.Status needs { std.sys.Clock } {
+    let .Some(talk) = s.talk else {
+        return bloodpoint.web.Status { slide: 0, step: 0, slides: 1, steps: 1, title: "", notes: [], next: "", seconds: 0, running: false }
+    }
+    let at = s.session.at
+    let slide: view bloodpoint.core.Slide = talk.slides[at.slide]
+    bloodpoint.web.Status {
+        slide: at.slide,
+        step: at.step,
+        slides: talk.slides.len(),
+        steps: slide.steps(),
+        title: slide.title_text(),
+        notes: slide.notes.clone(),
+        next: if at.slide + 1 < talk.slides.len() { talk.slides[at.slide + 1].title_text() } else { "" },
+        seconds: s.timer.passed(wall_ms()) / 1000,
+        running: s.timer.since_ms > 0,
+    }
+}
+
+/// Answers phones. Returns what one of them asked for.
+priv fn Stage.listen(mut s: Stage) -> Option<bloodpoint.core.Command> needs { std.sys.Clock, std.sys.Net, std.sys.Random } {
+    if s.remotes.is_empty() { return .None }
+    let status = s.status()
+    let .Some(event) = s.remotes[0].poll(status) else { return .None }
+    match event {
+        .Paired => {
+            s.code = .None
+            .None
+        }
+        .Wish(.Next) => .Some(.Next),
+        .Wish(.Back) => .Some(.Previous),
+        .Wish(.Timer) => .Some(.PauseTimer),
+        .Wish(.Reset) => .Some(.ResetTimer),
+    }
+}
+
+/// Presents until the presenter leaves. Returns what went wrong with the terminal, if anything.
+pub fn present(move plan: Plan, move remotes: Vec<Remote>) -> Option<str> needs {
+    std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, pty.PtySys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup
+} {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    if !host.is_tty() {
+        let _ = host.close()
+        for remote in move remotes { remote.close() }
+        return .Some("this isn't a terminal")
+    }
+    let input = std.bytes.Bytes.new()
+    let answers = ask(mut host, mut input)
+    plan.adapt(answers)
+    let s = Stage {
+        plan: move plan,
+        talk: .None,
+        problem: .None,
+        session: bloodpoint.core.Session {},
+        runner: bloodpoint.runner.Runner.new(0, ""),
+        gallery: Gallery.new(0),
+        screen: screen_of(host.size()),
+        painted: .None,
+        painted_moments: [],
+        pressed: [],
+        stamps: [],
+        next_file_check: 0,
+        next_moment: .None,
+        scroll: 0,
+        timer: Timer {},
+        runs: 0,
+        must_run: false,
+        clock: clock(),
+        remotes: move remotes,
+        code: .None,
+    }
+    s.load()
+    let _ = s.follow()
+    // That was asked before we were here.
+    s.must_run = false
+    s.invite()
+    let decoder = terminal.input_stream()
+    let open = true
+    // Keys pressed while the terminal was answering count too.
+    let waiting = input.len() > 0
+    while open {
+        let frame = s.frame()
+        if s.code is .Some(code) {
+            if !frame.show_qr(code, "Scan with your phone. Esc hides this.") {
+                frame = message("The code for your phone needs a larger window. Press Esc to go on without it.", bloodpoint.core.Style {}, s.screen)
+            }
+        }
+        if !host.write(std.bytes.of_str(s.paint(frame))) { break }
+        let before = s.session.at
+        let deadline = decoder.wait_deadline(s.next_wake(std.perf.now_ns()))
+        let chunk: [u8; 4096] = [0; 4096]
+        let count = if waiting { 0 } else { host.read(deadline, mut chunk[0..]) }
+        waiting = false
+        if count < 0 { break }
+        if count > 0 && host.last_read_was_report() {
+            s.screen = screen_of(host.size())
+            s.painted = .None
+            continue
+        }
+        input.push_bytes(chunk[0..count.to_u64()])
+        while open {
+            let command: bloodpoint.core.Command = .RunCode
+            if !s.must_run {
+            let event = terminal.decode(mut decoder, input.view_of(), std.perf.now_ns())
+            if event is .None { break }
+            let .Some(press) = press(event) else { continue }
+            s.pressed.push(press)
+            command = match s.plan.bindings.read(s.pressed) {
+                .Command(command) => command,
+                .Wait => continue,
+                .Nothing => {
+                    s.pressed.clear()
+                    continue
+                }
+            }
+            s.pressed.clear()
+            }
+            s.must_run = false
+            // Any key but the one that asks for a code takes it away.
+            if command == .ShowRemote { s.invite() } else { s.hide_code() }
+            match s.obey(mut host, command) {
+                .Continue => {}
+                .Quit => { open = false }
+                .Suspend => {
+                    // The shell takes over until `fg`. The terminal package restores the screen.
+                    std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.os.SIGTSTP) catch {
+                        std.os.Errno { .. } => { s.problem = .Some("this system can't suspend programs") }
+                    }
+                    s.painted = .None
+                }
+                .Handover(run) => {
+                    let _ = host.close()
+                    if s.talk is .Some(talk) { s.runner.hand_over(run, talk.runs[run]) }
+                    host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+                    s.painted = .None
+                }
+            }
+        }
+        terminal.compact_input(mut decoder, mut input)
+        // What a phone can ask for never quits or suspends.
+        if s.listen() is .Some(command) { let _ = s.obey(mut host, command) }
+        if s.session.at != before {
+            s.timer.begin(wall_ms())
+            s.publish(false)
+        }
+        let here = s.session.at.slide
+        if s.follow() { break }
+        // The next or previous slide looks the same whichever window or phone asked for it.
+        let there = s.session.at.slide
+        if (there == here + 1 || there + 1 == here) && !s.plan.setup.options.render_speaker_notes_only {
+            s.animate(mut host, there < here)
+        }
+        if s.session.at != before { s.scroll = 0 }
+        s.clock = clock()
+        let now = std.perf.now_ns()
+        if s.plan.watch && now >= s.next_file_check {
+            s.next_file_check = now + FILE_CHECK_NS
+            for (path, known) in s.stamps {
+                if stamp(path) != known {
+                    s.load()
+                    break
+                }
+            }
+        }
+        if s.runner.is_busy() {
+            let news = s.runner.poll(bloodpoint.core.Size { width: 80, height: 24 })
+            if s.talk is .Some(talk) {
+                let changed = talk.clone()
+                for (run, bytes) in news.images { s.runner.states[run].image = changed.add_image(bytes.clone()) }
+                if news.changed { s.check_code() }
+                if !news.images.is_empty() {
+                    s.gallery.update(changed)
+                    s.talk = .Some(changed)
+                }
+            }
+        }
+    }
+    s.publish(true)
+    if s.plan.abilities.images == .Kitty { let _ = host.write(std.bytes.of_str(bloodpoint.term.kitty_forget())) }
+    if s.plan.settings.show_progress { let _ = host.write(std.bytes.of_str("\u{1b}]9;4;0\u{1b}\\")) }
+    let _ = host.close()
+    let Stage { runner, remotes: left, .. } = s
+    for remote in move left { remote.close() }
+    let _ = runner.close()
+    .None
+}
+
+/// Asks the terminal what it can do. Keys pressed meanwhile stay in `input`.
+priv fn ask(
+    mut host: terminal.Host,
+    mut input: std.bytes.Bytes,
+) -> bloodpoint.term.Answers needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let text = ""
+    let deadline = std.perf.now_ns() + SECOND / 2
+    if !host.write(std.bytes.of_str(bloodpoint.term.QUESTIONS)) { return bloodpoint.term.Answers {} }
+    while std.perf.now_ns() < deadline && !bloodpoint.term.is_answered(text) {
+        let chunk: [u8; 4096] = [0; 4096]
+        let count = host.read(deadline, mut chunk[0..])
+        if count < 0 { break }
+        if host.last_read_was_report() { continue }
+        input.push_bytes(chunk[0..count.to_u64()])
+        text = std.text.from_utf8_lossy(input.view_of())
+    }
+    bloodpoint.term.Answers.read(text)
+}

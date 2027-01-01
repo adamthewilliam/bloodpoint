@@ -1,0 +1,149 @@
+/// The phone remote: which requests are answered, and how. It never touches the network itself.
+///
+/// The code on the screen holds a secret that works once. The phone trades it for a key, and every
+/// request after that needs the key. A tap says which slide it was meant for, so taps that arrive
+/// twice, or late, change nothing.
+namespace bloodpoint.web
+
+/// Larger requests are refused.
+pub const LONGEST_REQUEST: u64 = 8192
+
+pub struct Gate {
+    /// What the phone calls us, such as `192.168.1.5:49152`.
+    host: str
+    secret: Option<str> = .None
+    key: Option<str> = .None
+}
+
+/// What the phone shows.
+@derive(std.Json)
+pub struct Status {
+    slide: u64
+    step: u64
+    slides: u64
+    steps: u64
+    title: str
+    notes: Vec<str>
+    next: str
+    seconds: u64
+    running: bool
+}
+
+@derive(std.Json)
+priv struct Tap { what: str, slide: u64, step: u64, running: bool = false }
+
+/// What a phone asks for. It has been checked that the phone saw how things are now.
+@derive(Copy, Eq, Show)
+pub enum Wish { Next, Back, Timer, Reset }
+
+pub struct Answer { bytes: str, wish: Option<Wish> = .None, paired: bool = false }
+
+@derive(Copy, Eq, Show)
+pub enum Arrived { Part, All, Bad }
+
+/// Whether a whole request has arrived.
+pub fn arrived(text: str) -> Arrived {
+    if text.len() > LONGEST_REQUEST { return .Bad }
+    let end = text.find("\r\n\r\n") catch { std.NotFound { .. } => return .Part }
+    let length: u64 = 0
+    let head = text[0..end].clone()
+    for line in head.split("\r\n") {
+        let (name, value) = header(line)
+        // We only need simple requests, and guessing about others is how servers get tricked.
+        if name == "transfer-encoding" { return .Bad }
+        if name == "content-length" { length = std.text.parse_u64(value) catch { std.Malformed { .. } => return .Bad, std.Overflow { .. } => return .Bad } }
+    }
+    if length > LONGEST_REQUEST { return .Bad }
+    if text.len() >= end + 4 + length { .All } else { .Part }
+}
+
+priv fn header(line: str) -> (str, str) {
+    let at = line.find(":") catch { std.NotFound { .. } => return ("", "") }
+    (line[0..at].lower(), line[at + 1..].trim().clone())
+}
+
+/// The value of a header, or `None` when it isn't there exactly once.
+priv fn only(text: str, wanted: str) -> Option<str> {
+    let out: Option<str> = .None
+    for line in text.split("\r\n") {
+        let (name, value) = header(line)
+        if name != wanted { continue }
+        if out.is_some() { return .None }
+        out = .Some(value)
+    }
+    out
+}
+
+/// Compares without telling how much was right by how long it takes.
+priv fn same_secret(a: str, b: Option<str>) -> bool {
+    let .Some(known) = b else { return false }
+    if known.is_empty() { return false }
+    let (x, y) = (std.crypto.sha256(std.bytes.of_str(a)), std.crypto.sha256(std.bytes.of_str(known)))
+    let different: u8 = 0
+    for i in 0..32u64 { different = different | x[i] ^ y[i] }
+    different == 0
+}
+
+priv fn respond(status: str, kind: str, body: str) -> str {
+    let policy = "default-src 'none'; connect-src 'self'; style-src ${hash(REMOTE_CSS)}; script-src ${hash(REMOTE_JS)}; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    std.text.join([
+        "HTTP/1.1 ${status}", "Content-Type: ${kind}", "Content-Length: ${body.len()}", "Connection: close", "Cache-Control: no-store",
+        "Content-Security-Policy: ${policy}", "X-Content-Type-Options: nosniff", "X-Frame-Options: DENY", "Referrer-Policy: no-referrer", "", body.clone(),
+    ], "\r\n")
+}
+
+priv fn refuse(status: str) -> Answer { Answer { bytes: respond(status, "text/plain", "") } }
+
+/// Lets one phone in with this secret. Codes from before stop working.
+pub fn Gate.invite(mut g: Gate, secret: str) { g.secret = .Some(secret.clone()) }
+
+/// Answers one whole request. `key` is random, and becomes the phone's key if it gets in.
+pub fn Gate.answer(mut g: Gate, request: str, status: Status, key: str) -> Answer {
+    if arrived(request) != .All { return refuse("400 Bad Request") }
+    let end = request.find("\r\n\r\n") catch { std.NotFound { .. } => return refuse("400 Bad Request") }
+    let head = request[0..end].clone()
+    let body = request[end + 4..].clone()
+    let words = head.split("\r\n")[0].split(" ").map { w => w.clone() }
+    if words.len() != 3 { return refuse("400 Bad Request") }
+    // Another website can point its own name at us, but then this is that name.
+    if only(head, "host") != .Some(g.host.clone()) { return refuse("403 Forbidden") }
+    if words[0] == "GET" {
+        if words[1] != "/" { return refuse("404 Not Found") }
+        return Answer { bytes: respond("200 OK", "text/html; charset=utf-8", remote_page()) }
+    }
+    if words[0] != "POST" { return refuse("405 Method Not Allowed") }
+    // Browsers always say which site a request like this comes from.
+    if only(head, "origin") != .Some("http://${g.host}") { return refuse("403 Forbidden") }
+    if words[1] == "/pair" {
+        if !same_secret(body, g.secret) { return refuse("403 Forbidden") }
+        g.secret = .None
+        g.key = .Some(key.clone())
+        return Answer { bytes: respond("200 OK", "text/plain", key), paired: true }
+    }
+    if !same_secret(only(head, "x-bloodpoint") ?? "", g.key) { return refuse("403 Forbidden") }
+    let wish: Option<Wish> = .None
+    match words[1] {
+        "/state" => {}
+        "/tap" => {
+            let tap = std.json.decode<Tap>(body) catch { std.json.Bad { .. } => return refuse("400 Bad Request") }
+            let current = tap.slide == status.slide && tap.step == status.step
+            match tap.what {
+                "next" => { if current { wish = .Some(.Next) } }
+                "back" => { if current { wish = .Some(.Back) } }
+                "timer" => { if tap.running == status.running { wish = .Some(.Timer) } }
+                "reset" => { wish = .Some(.Reset) }
+                _ => return refuse("400 Bad Request"),
+            }
+        }
+        _ => return refuse("404 Not Found"),
+    }
+    Answer { bytes: respond("200 OK", "application/json", std.json.encode(status)), wish }
+}
+
+pub fn remote_page() -> str {
+    std.text.join([
+        "<!doctype html>", "<html lang=\"en\">", "<meta charset=\"utf-8\">",
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">", "<title>Bloodpoint remote</title>",
+        "<style>${REMOTE_CSS}</style>", REMOTE_BODY, "<script>${REMOTE_JS}</script>", "",
+    ], "\n")
+}

@@ -1,0 +1,68 @@
+/// Finds the addresses on a frame, so that they can be clicked.
+namespace bloodpoint.core
+
+@derive(Eq, Show)
+pub struct Link { row: u64, column: u64, width: u64, url: str }
+
+/// Addresses are the only text that is both slanted and underlined. A long one can be on several
+/// rows, and then every part links to all of it.
+pub fn Frame.links(f: Frame) -> Vec<Link> {
+    let out: Vec<Link> = []
+    let parts: Vec<Link> = []
+    let url = ""
+    for row in 0..f.size.height {
+        let column: u64 = 0
+        while column < f.size.width {
+            if !is_address(f, row, column) {
+                // Only spaces may come between the parts of one address.
+                if f.cells[row * f.size.width + column].text != " " { finish(mut out, mut parts, mut url) }
+                column += 1
+                continue
+            }
+            let start = column
+            while column < f.size.width && is_address(f, row, column) {
+                url.push(f.cells[row * f.size.width + column].text)
+                column += 1
+            }
+            parts.push(Link { row, column: start, width: column - start, url: "" })
+        }
+    }
+    finish(mut out, mut parts, mut url)
+    out
+}
+
+priv fn is_address(f: Frame, row: u64, column: u64) -> bool {
+    let cell: view Cell = f.cells[row * f.size.width + column]
+    cell.style.italics && cell.style.underlined && cell.text != " "
+}
+
+priv fn finish(mut out: Vec<Link>, mut parts: Vec<Link>, mut url: str) {
+    // Nothing else can be opened safely, such as `javascript:`.
+    if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
+        for part in parts { out.push(Link { row: part.row, column: part.column, width: part.width, url: url.clone() }) }
+    }
+    parts.clear()
+    url = ""
+}
+
+/// The address in plain ASCII, which is all that terminals and PDFs take.
+pub fn encoded(url: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    let at: u64 = 0
+    while at < url.len() {
+        let byte = url.byte(at)
+        if byte > 32 && byte < 127 {
+            out.push(url[at..at + 1])
+            at += 1
+            continue
+        }
+        let end = std.text.next_grapheme(url, at)
+        for i in at..end {
+            let b = url.byte(i).to_u64()
+            out.push("%${digits[b / 16..b / 16 + 1]}${digits[b % 16..b % 16 + 1]}")
+        }
+        at = end
+    }
+    out
+}

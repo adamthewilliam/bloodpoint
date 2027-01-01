@@ -1,0 +1,54 @@
+/// Draws a whole talk ahead of time, for files that others open.
+namespace bloodpoint.core
+
+/// The grids that slides are drawn on, from large text to small. The page picks the shape that fits
+/// the window best, so a phone gets tall slides.
+pub const WIDE: [Size; 4] = [
+    Size { width: 96, height: 27 }, Size { width: 128, height: 36 },
+    Size { width: 160, height: 45 }, Size { width: 220, height: 62 },
+]
+pub const SQUARE: [Size; 4] = [
+    Size { width: 80, height: 30 }, Size { width: 104, height: 39 },
+    Size { width: 136, height: 51 }, Size { width: 180, height: 68 },
+]
+pub const TALL: [Size; 4] = [
+    Size { width: 44, height: 44 }, Size { width: 56, height: 56 },
+    Size { width: 70, height: 70 }, Size { width: 90, height: 90 },
+]
+
+/// A slide that doesn't fit, even with the smallest text.
+@derive(Copy, Eq, Show)
+pub struct Overflow { slide: u64, rows: u64 }
+
+/// Every step of every slide on one grid.
+pub struct Drawn { size: Size, slides: Vec<Vec<Frame>>, overflows: Vec<Overflow> }
+
+priv fn Talk.draw_all(talk: Talk, runs: [RunState], size: Size) -> Drawn {
+    let drawn = Drawn { size, slides: [], overflows: [] }
+    for slide in 0..talk.slides.len() {
+        let frames: Vec<Frame> = []
+        let rows: u64 = 0
+        for step in 0..talk.slides[slide].steps() {
+            let frame = talk.draw(At { slide, step }, Screen.new(size), [], runs) catch {
+                TooSmall { .. } => {
+                    rows = std.num.max(rows, 1)
+                    Frame.blank(size)
+                }
+            }
+            rows = std.num.max(rows, frame.overflow)
+            frames.push(frame)
+        }
+        if rows > 0 { drawn.overflows.push(Overflow { slide, rows }) }
+        drawn.slides.push(frames)
+    }
+    drawn
+}
+
+/// Uses the largest text at which every slide fits.
+pub fn Talk.draw_fitting(talk: Talk, runs: [RunState], sizes: [Size]) -> Drawn {
+    for i in 0..sizes.len() - 1 {
+        let drawn = talk.draw_all(runs, sizes[i])
+        if drawn.overflows.is_empty() { return drawn }
+    }
+    talk.draw_all(runs, sizes[sizes.len() - 1])
+}

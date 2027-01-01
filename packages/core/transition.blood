@@ -1,0 +1,113 @@
+/// The frames between two slides.
+namespace bloodpoint.core
+
+@derive(Copy, Eq, Show)
+pub enum Animation { SlideHorizontal, Fade, CollapseHorizontal, BloodCurtain }
+
+@derive(Copy, Eq, Show)
+pub struct Transition { animation: Animation, duration_ms: u64 = 1000, frames: u64 = 30 }
+
+/// What is on screen after `step` of `steps`. At step 0 that is exactly `from`, and at the last
+/// step exactly `to`. `back` plays it in the other direction. `seed` picks the order of a fade.
+pub fn Transition.frame(t: Transition, from: Frame, to: Frame, step: u64, steps: u64, back: bool, seed: u64) -> Frame {
+    if step == 0 || from.size != to.size { return from.clone() }
+    if step >= steps { return to.clone() }
+    if t.animation == .BloodCurtain { return curtain(from, to, step, steps, back, seed) }
+    let size = from.size
+    let out = Frame.blank(size)
+    // Halfway, the background of the new slide takes over.
+    out.background = if step * 2 < steps { from.background } else { to.background }
+    let part = match t.animation {
+        .SlideHorizontal | .Fade => size.width,
+        .CollapseHorizontal | .BloodCurtain => size.width - size.width / 2,
+    }
+    let moved = part * step / steps
+    for row in 0..size.height {
+        for column in 0..size.width {
+            let at = row * size.width + column
+            // Whether the cell comes from the new slide, and from where on it.
+            let (arrived, index) = match t.animation {
+                .SlideHorizontal => {
+                    if back {
+                        if column < moved { (true, at + size.width - moved) } else { (false, at - moved) }
+                    } else if column + moved < size.width { (false, at + moved) } else { (true, at + moved - size.width) }
+                }
+                .Fade => (std.rand.splitmix_mix(seed + at) % steps < step, at),
+                .CollapseHorizontal | .BloodCurtain => (column < moved || column + moved >= size.width, at),
+            }
+            let cell = if arrived { to.cells[index].clone() } else { from.cells[index].clone() }
+            cell.style.bg = if arrived { to.background_at(index) } else { from.background_at(index) }
+            out.cells[at] = cell
+        }
+    }
+    out.mend()
+    out
+}
+
+/// Where a cell on the way came from: the old slide or the new one, and which of its cells.
+@derive(Copy, Eq, Show)
+pub struct Origin { new: bool, at: u64 }
+
+priv const NEW_SLIDE: u64 = 1 << 23
+
+/// Where every cell of `frame` came from, for the same arguments. Nothing for cells of the animation
+/// itself, such as blood.
+pub fn Transition.origins(t: Transition, from: Frame, to: Frame, step: u64, steps: u64, back: bool, seed: u64) -> Vec<Option<Origin>> {
+    // Blank cells never show their text color, so that can carry a number through the animation.
+    t.frame(from.numbered(0), to.numbered(NEW_SLIDE), step, steps, back, seed).cells.map { cell =>
+        if cell.text == " " && cell.style.fg is .Some(.Rgb { r, g, b }) {
+            let number = r.to_u64() << 16 | g.to_u64() << 8 | b.to_u64()
+            .Some(Origin { new: number >= NEW_SLIDE, at: number % NEW_SLIDE })
+        } else { .None }
+    }
+}
+
+fn Frame.numbered(f: Frame, first: u64) -> Frame {
+    let out = Frame.blank(f.size)
+    out.background = f.background
+    for at in 0..f.cells.len() {
+        let n = first + at
+        out.cells[at].style = Style {
+            fg: .Some(.Rgb { r: (n >> 16 & 255).to_u8(), g: (n >> 8 & 255).to_u8(), b: (n & 255).to_u8() }),
+            bg: f.cells[at].style.bg,
+        }
+    }
+    out
+}
+
+/// How long an animation takes when nobody says. Blood needs more frames to look like it flows.
+pub fn Transition.usual(animation: Animation) -> Transition {
+    if animation == .BloodCurtain { Transition { animation, duration_ms: 1100, frames: 50 } } else { Transition { animation } }
+}
+
+/// The names of the animations in the settings.
+pub fn Animation.named(name: str) -> Option<Animation> {
+    match name {
+        "slide_horizontal" => .Some(.SlideHorizontal),
+        "fade" => .Some(.Fade),
+        "collapse_horizontal" => .Some(.CollapseHorizontal),
+        "blood_curtain" => .Some(.BloodCurtain),
+        _ => .None,
+    }
+}
+
+pub fn Animation.name(a: Animation) -> str {
+    match a { .SlideHorizontal => "slide_horizontal", .Fade => "fade", .CollapseHorizontal => "collapse_horizontal", .BloodCurtain => "blood_curtain" }
+}
+
+/// Replaces halves of wide characters that lost their other half with spaces.
+fn Frame.mend(mut f: Frame) {
+    for at in 0..f.cells.len() {
+        let column = at % f.size.width
+        let text = f.cells[at].text.clone()
+        let broken = if text.is_empty() {
+            column == 0 || !(f.cells[at - 1].text.is_empty() || std.text.str_width(f.cells[at - 1].text) > 1 || f.cells[at - 1].style.size > 1)
+        } else {
+            std.text.str_width(text) > 1 && (column + 1 == f.size.width || !f.cells[at + 1].text.is_empty())
+        }
+        if broken || f.cells[at].style.size > 1 {
+            f.cells[at].text = " "
+            f.cells[at].style.size = 1
+        }
+    }
+}

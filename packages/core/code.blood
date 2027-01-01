@@ -1,0 +1,267 @@
+/// Code blocks: what is written after the opening fence, and how code is colored.
+namespace bloodpoint.core
+
+/// Everything after the opening fence, such as `rust +line_numbers {1,3-5}`.
+@derive(Eq, Show)
+pub struct CodeInfo {
+    language: str = ""
+    line_numbers: bool = false
+    no_background: bool = false
+    render: bool = false
+    width: Option<u64> = .None
+    /// `Some` when the code can be run.
+    run: Option<RunKind> = .None
+    executor: Option<str> = .None
+    automatic: bool = false
+    pty: Option<Pty> = .None
+    /// `Some("")` checks the code with the default executor.
+    validate: Option<str> = .None
+    should_fail: bool = false
+    id: Option<str> = .None
+    env: Option<str> = .None
+    /// The lines to light up at each step, as first and last lines.
+    groups: Vec<Vec<(u64, u64)>> = all_lines()
+}
+
+fn all_lines() -> Vec<Vec<(u64, u64)>> { [[(1, std.u64.MAX)]] }
+
+pub struct BadCodeInfo { why: str }
+
+priv fn bad_info(why: str) -> BadCodeInfo { BadCodeInfo { why: why.clone() } }
+
+/// Splits off everything up to the next space.
+priv fn next_word(text: str) -> (str, str) {
+    let at = text.find(" ") catch { std.NotFound { .. } => return (text.clone(), "") }
+    (text[0..at].clone(), text[at..].clone())
+}
+
+fn split_once(text: str, mark: str) -> Option<(str, str)> {
+    let at = text.find(mark) catch { std.NotFound { .. } => return .None }
+    .Some((text[0..at].clone(), text[at + mark.len()..].clone()))
+}
+
+priv fn small_number(text: str) -> Option<u64> {
+    let n = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow => return .None }
+    if n > 65_535 { .None } else { .Some(n) }
+}
+
+pub fn CodeInfo.parse(text: str) -> CodeInfo fails { BadCodeInfo } {
+    let (language, rest) = next_word(text)
+    let info = CodeInfo { language }
+    let seen: Vec<str> = []
+    while true {
+        while rest.starts_with(" ") { rest = rest[1..].clone() }
+        if rest.is_empty() { break }
+        if rest.starts_with("{") {
+            let .Some((inside, after)) = split_once(rest[1..].clone(), "}") else {
+                fail bad_info("invalid highlighted lines: no enclosing '}'")
+            }
+            once(mut seen, "{}")?
+            if !inside.trim().is_empty() { info.groups = line_groups(inside)? }
+            rest = after
+            continue
+        }
+        let (word, after) = next_word(rest)
+        rest = after
+        if !word.starts_with("+") { fail bad_info("invalid code attribute: ${word}") }
+        info.attribute(word[1..].clone(), mut seen)?
+    }
+    if info.width.is_some() && !info.render { fail bad_info("attribute width can only be set in +render blocks") }
+    info
+}
+
+priv fn once(mut seen: Vec<str>, name: str) fails { BadCodeInfo } {
+    if seen.contains(name) { fail bad_info("duplicate attribute: ${name}") }
+    seen.push(name.clone())
+}
+
+priv fn CodeInfo.attribute(mut info: CodeInfo, word: str, mut seen: Vec<str>) fails { BadCodeInfo } {
+    let name = word.clone()
+    let value: Option<str> = .None
+    if split_once(word, ":") is .Some((before, after)) {
+        name = before.clone()
+        value = .Some(after.clone())
+    }
+    once(mut seen, name)?
+    let takes_value = ["exec", "auto_exec", "exec_replace", "id", "validate", "acquire_terminal", "width", "expect", "pty", "env"]
+    let needs_value = ["id", "width", "expect", "env"]
+    if value.is_some() && !listed(takes_value, name) || value.is_none() && listed(needs_value, name) {
+        fail bad_info("invalid code attribute: +${word}")
+    }
+    match name {
+        "line_numbers" => { info.line_numbers = true }
+        "no_background" => { info.no_background = true }
+        "exec" => info.runs(.Output, value)?,
+        "auto_exec" => {
+            info.runs(.Output, value)?
+            info.automatic = true
+        }
+        "exec_replace" => info.runs(.Replace, value)?,
+        "image" => info.runs(.Image, .None)?,
+        "acquire_terminal" => info.runs(.Handover, value)?,
+        "pty" => {
+            info.runs(.Output, .None)?
+            info.pty = .Some(pty(value ?? "")?)
+        }
+        "render" => {
+            if info.run.is_some() { fail together() }
+            info.render = true
+        }
+        "validate" => { info.validate = .Some(value ?? "") }
+        "id" => { info.id = value }
+        "env" => { info.env = value }
+        "width" => {
+            let width = percentage(value ?? "")
+            if width.is_none() { fail bad_info("invalid width: value must be a percentage between 1% and 100%") }
+            info.width = width
+        }
+        "expect" => match value ?? "" {
+            "success" => {}
+            "failure" | "fail" => { info.should_fail = true }
+            _ => fail bad_info("invalid code attribute: +${word}"),
+        },
+        _ => fail bad_info("invalid code attribute: +${word}"),
+    }
+}
+
+priv fn listed(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+priv fn together() -> BadCodeInfo { bad_info("+exec_replace +image and +render can't be used together") }
+
+/// `+exec` and `+image` together mean `+image`: only the plain form can be combined.
+priv fn CodeInfo.runs(mut info: CodeInfo, kind: RunKind, executor: Option<str>) fails { BadCodeInfo } {
+    if info.render { fail together() }
+    if info.executor.is_none() { info.executor = executor.clone() }
+    let now = info.run ?? .Output
+    if now == .Output {
+        info.run = .Some(kind)
+    } else if kind != .Output {
+        fail together()
+    }
+}
+
+priv fn pty(value: str) -> Pty fails { BadCodeInfo } {
+    let wrong = "invalid pty args, expected '[standby:]<columns>:<rows>'"
+    let rest = value.clone()
+    let size = Pty {}
+    if rest.starts_with("standby") {
+        size.standby = true
+        rest = rest["standby".len()..].clone()
+        if !rest.is_empty() {
+            if !rest.starts_with(":") { fail bad_info(wrong) }
+            rest = rest[1..].clone()
+        }
+    }
+    if rest.is_empty() { return size }
+    let .Some((columns, rows)) = split_once(rest, ":") else { fail bad_info(wrong) }
+    size.columns = small_number(columns)
+    size.rows = small_number(rows)
+    if size.columns.is_none() || size.rows.is_none() { fail bad_info(wrong) }
+    size
+}
+
+/// Reads `1,3-5|all`.
+priv fn line_groups(text: str) -> Vec<Vec<(u64, u64)>> fails { BadCodeInfo } {
+    let groups: Vec<Vec<(u64, u64)>> = []
+    for group in text.split("|") {
+        let ranges: Vec<(u64, u64)> = []
+        for part in group.split(",") {
+            let piece = part.trim()
+            if piece == "all" {
+                ranges.push((1, std.u64.MAX))
+            } else if split_once(piece, "-") is .Some((first, last)) {
+                ranges.push((line_number(first)?, line_number(last)?))
+            } else {
+                let n = line_number(piece)?
+                ranges.push((n, n))
+            }
+        }
+        groups.push(ranges)
+    }
+    groups
+}
+
+priv fn line_number(text: str) -> u64 fails { BadCodeInfo } {
+    let .Some(n) = small_number(text.trim()) else { fail bad_info("invalid highlighted lines: not a number: '${text}'") }
+    n
+}
+
+// --- Colors -------------------------------------------------------------------------------------
+
+/// The colors of a code theme.
+struct CodeColors { background: Option<Color>, inks: Vec<Option<Color>> }
+
+fn CodeColors.find(name: str) -> Option<CodeColors> {
+    for line in CODE_THEMES.lines() {
+        let .Some((known, values)) = split_once(line, "|") else { continue }
+        if known != name { continue }
+        let colors: Vec<Option<Color>> = []
+        for v in values.split(" ") { colors.push(if RawColor.parse(v) is .Some(.Fixed(c)) { .Some(c) } else { .None }) }
+        return .Some(CodeColors { background: colors[0], inks: colors })
+    }
+    .None
+}
+
+fn CodeColors.ink(c: CodeColors, tone: syntax.Tone) -> Option<Color> {
+    let column: u64 = match tone {
+        .Plain | .Space | .Parameter => 1,
+        .Comment => 2,
+        .Keyword => 3,
+        .Operator => 4,
+        .StringLit => 5,
+        .Number => 6,
+        .Constant | .Info => 7,
+        .Function => 8,
+        .Type => 10,
+        .Punctuation => 12,
+        .Variable => 13,
+        .Property => 15,
+        .Addition => 16,
+        .Deletion => 17,
+    }
+    c.inks[column]
+}
+
+/// The name the highlighter knows a language by. Languages it doesn't know, but that look like C,
+/// are colored by its general rules, and the rest are shown as plain text.
+priv fn lexer_name(language: str) -> str {
+    match canonical(language) {
+        "cpp" => "c",
+        "java" | "csharp" | "go" | "dart" | "php" | "scala" | "zig" | "odin" | "d" | "gdscript" | "protobuf" => "generic",
+        "rust-script" => "rust",
+        "zsh" | "fish" | "wsl" | "docker" | "make" | "dotenv" => "sh",
+        "svelte" | "vue" => "tsx",
+        "terraform" | "puppet" => "toml",
+        other => other,
+    }
+}
+
+/// Whether code in this language gets any colors.
+pub fn can_highlight(language: str) -> bool { syntax.lang_from_name(lexer_name(language)) != .Plain }
+
+/// Colors each line. The text is always exactly the source.
+fn colored(lines: [str], language: str, colors: CodeColors, background: Option<Color>) -> Vec<Vec<Text>> {
+    let lexer = syntax.start(lexer_name(language))
+    let out: Vec<Vec<Text>> = []
+    for line in lines {
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lexer, line, mut spans)
+        let row: Vec<Text> = []
+        let at: u64 = 0
+        for span in spans {
+            if span.start > at {
+                row.push(Text { text: line[at..span.start].clone(), style: Style { fg: colors.ink(.Plain), bg: background } })
+            }
+            row.push(Text { text: line[span.start..span.end].clone(), style: Style { fg: colors.ink(span.tone), bg: background } })
+            at = span.end
+        }
+        if at < line.len() || row.is_empty() {
+            row.push(Text { text: line[at..].clone(), style: Style { fg: colors.ink(.Plain), bg: background } })
+        }
+        out.push(row)
+    }
+    out
+}

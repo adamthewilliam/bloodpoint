@@ -1,0 +1,82 @@
+/// The font inside the program, for what a terminal doesn't draw itself: diagrams and PDFs.
+namespace bloodpoint.font
+
+/// Every letter is this wide, compared to the font's size.
+pub const WIDTH: f64 = 0.6
+
+/// How much slanted text leans. The font itself only has upright letters.
+pub const SLANT: f64 = 0.2
+
+/// The font file, regular or bold.
+pub fn file(bold: bool) -> Vec<u8> {
+    std.enc.base64_decode_vec(std.bytes.of_str(if bold { BOLD } else { REGULAR }), .Standard) catch { std.Malformed { .. } => [] }
+}
+
+/// The icons of alerts, in base64. Most computers have no font with these.
+pub const ICONS_BASE64: str = ICONS
+
+pub fn icons() -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(ICONS), .Standard) catch { std.Malformed { .. } => [] } }
+
+/// Draws letters as shapes.
+pub struct Pen { regular: Vec<u8>, bold: Vec<u8> }
+
+pub fn Pen.new() -> Pen { Pen { regular: file(false), bold: file(true) } }
+
+@derive(Copy, Eq, Show)
+pub struct Look { size: f64, bold: bool = false, slanted: bool = false }
+
+/// `path` is what goes in the `d` of an SVG path. `missing` has the letters the font doesn't know.
+pub struct Outline { path: str, missing: str }
+
+priv struct Tracer { path: str, x: f64, y: f64, scale: f64, slant: f64 }
+
+/// Two decimals are enough to not see a difference.
+pub fn number(value: f64) -> str {
+    let hundredths = (if value < 0.0 { 0.0 - value } else { value }) * 100.0 + 0.5
+    let whole = hundredths.to_u64()
+    let rest = whole % 100
+    let sign = if value < 0.0 && whole > 0 { "-" } else { "" }
+    if rest == 0 { return "${sign}${whole / 100}" }
+    "${sign}${whole / 100}.${if rest < 10 { "0" } else { "" }}${rest}"
+}
+
+priv fn Tracer.point(t: Tracer, x: f32, y: f32) -> str {
+    let (a, b) = (x.to_f64(), y.to_f64())
+    "${number(t.x + (a + b * t.slant) * t.scale)} ${number(t.y - b * t.scale)}"
+}
+
+impl text.font.OutlineSink for Tracer {
+    fn move_to(mut sink: Tracer, x: f32, y: f32) { sink.path.push("M${sink.point(x, y)}") }
+    fn line_to(mut sink: Tracer, x: f32, y: f32) { sink.path.push("L${sink.point(x, y)}") }
+    fn quad_to(mut sink: Tracer, cx: f32, cy: f32, x: f32, y: f32) { sink.path.push("Q${sink.point(cx, cy)} ${sink.point(x, y)}") }
+    fn cubic_to(mut sink: Tracer, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        sink.path.push("C${sink.point(c1x, c1y)} ${sink.point(c2x, c2y)} ${sink.point(x, y)}")
+    }
+    fn close(mut sink: Tracer) { sink.path.push("Z") }
+}
+
+/// Draws one line of text. `x` is its left side and `y` the line that letters stand on.
+pub fn Pen.outline(p: Pen, line: str, x: f64, y: f64, look: Look) -> Outline {
+    let missing = ""
+    let t = Tracer { path: "", x, y, scale: look.size / 1000.0, slant: if look.slanted { SLANT } else { 0.0 } }
+    let face = text.font.Face.from_bytes(if look.bold { p.bold } else { p.regular }) catch {
+        text.font.Error { .. } => return Outline { path: "", missing: line.clone() }
+    }
+    t.scale = look.size / face.metrics().units_per_em.to_f64()
+    let scratch = text.font.Scratch.new()
+    let at: u64 = 0
+    while at < line.len() {
+        let c = std.text.decode_char(line, at)
+        let text = line[at..at + c.len].clone()
+        at += c.len
+        let width = std.text.str_width(text)
+        // Marks that belong to the letter before them.
+        if width == 0 { continue }
+        let glyph = face.glyph_id(c.c)
+        if glyph is .Some(id) {
+            face.outline_into(id, mut scratch, mut t) catch { text.font.Error { .. } => missing.push(text) }
+        } else { missing.push(text) }
+        t.x += width.to_f64() * look.size * WIDTH
+    }
+    Outline { path: t.path, missing }
+}

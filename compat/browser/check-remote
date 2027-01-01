@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Uses the phone remote as a phone would: reads the code off the screen with another program's QR
+# reader, opens it in a real browser, taps, and then tries to get in without permission.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+command -v uv >/dev/null || { echo "SKIPPED: there is no uv"; exit 0; }
+for name in google-chrome chromium chrome "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"; do
+  if command -v "$name" >/dev/null; then chrome=$name; break; fi
+done
+[ -n "${chrome:-}" ] || { echo "SKIPPED: there is no Chrome"; exit 0; }
+CHROME=$chrome uv run -q --with opencv-python-headless --with numpy --with pyte --with websocket-client python3 compat/browser/remote.py

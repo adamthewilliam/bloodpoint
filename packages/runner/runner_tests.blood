@@ -1,0 +1,100 @@
+/// Runs real programs, so these are the tests of what a deck can do to your computer.
+namespace bloodpoint.runner
+
+priv const SCREEN: bloodpoint.core.Size = bloodpoint.core.Size { width: 40, height: 6 }
+
+priv fn bash(code: str) -> bloodpoint.core.Run {
+    bloodpoint.core.Run {
+        kind: .Output,
+        executor: bloodpoint.core.Executor { filename: "script.sh", commands: [["bash", "$$pwd/script.sh"]] },
+        code: code.clone(),
+        slide: 0,
+        chunk: 0,
+        line: 1,
+    }
+}
+
+priv fn text(state: bloodpoint.core.RunState) -> Vec<str> {
+    state.lines.map { line => {
+        let out = ""
+        for piece in line { out.push(piece.text) }
+        out
+    } }
+}
+
+/// Runs it to the end, or for at most this long, and then stops it.
+priv fn result(spec: bloodpoint.core.Run, ms: u64) -> bloodpoint.core.RunState needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, pty.PtySys, std.os.Libc
+} {
+    let runner = Runner.new(1, "")
+    runner.start(0, spec, SCREEN)
+    let end = std.perf.now_ns() + ms * 1_000_000
+    while runner.is_busy() && std.perf.now_ns() < end {
+        let _ = runner.poll(SCREEN)
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    runner.close()[0].clone()
+}
+
+/// Whether a file is made within this time.
+priv fn appears(path: str, ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let end = std.perf.now_ns() + ms * 1_000_000
+    while std.perf.now_ns() < end {
+        if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+test "output, colors, order and failure" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let good = result(bash("echo a; echo b >&2; printf '\\033[31mred\\033[0m'"), 5000)
+        assert text(good) == ["a", "b", "red"] && good.status == .Success
+        assert good.lines[2][0].style.fg == .Some(.DarkRed)
+        assert result(bash("echo a; exit 3"), 5000).status == .Failure
+        let missing = bash("")
+        missing.executor.commands = [["no-such-program-here"]]
+        assert result(missing, 5000).status == .Failure
+    }
+}
+
+test "variables, hidden steps and a clean folder" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let spec = bash("echo $$FOO; pwd; ls \"$$(dirname \"$$0\")\"")
+        spec.env = [("FOO", "a b")]
+        spec.executor.quiet = true
+        spec.executor.commands = [["bash", "-c", "echo building"], ["bash", "$$pwd/script.sh"]]
+        let shown = text(result(spec, 5000))
+        assert shown[0] == "a b" && shown[2] == "script.sh" && shown.len() == 3
+        spec.executor.commands = [["bash", "-c", "echo broken; exit 1"], ["bash", "$$pwd/script.sh"]]
+        assert text(result(spec, 5000)) == ["broken"]
+    }
+}
+
+test "endless output is stopped and doesn't fill the memory" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let state = result(bash("yes"), 20_000)
+        assert state.status == .Failure
+        let rows = text(state)
+        assert rows[rows.len() - 1] == "[stopped after printing 1 MB]"
+    }
+}
+
+test "stopping also ends what the code started" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let mark = "${std.sys.temp_dir()}/bloodpoint-test-${std.perf.now_ns()}"
+        // The inner process would leave a file behind if it survived.
+        let state = result(bash("(sleep 1.2; touch ${mark}) & echo started; wait"), 500)
+        assert text(state) == ["started", "[stopped]"]
+        assert !appears(mark, 1500)
+    }
+}
+
+test "a disabled run never starts" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let mark = "${std.sys.temp_dir()}/bloodpoint-test-${std.perf.now_ns()}"
+        let spec = bash("touch ${mark}")
+        spec.kind = .Disabled
+        assert text(result(spec, 200)).is_empty() && !std.sys.Fs.exists(mark)?
+    }
+}

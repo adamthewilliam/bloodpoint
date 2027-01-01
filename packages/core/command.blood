@@ -1,0 +1,99 @@
+/// Commands written as comments, such as `<!-- pause -->`.
+namespace bloodpoint.core
+
+@derive(Eq, Show)
+pub enum SlideCommand {
+    Align(Alignment)
+    Background(Background)
+    Column(u64)
+    Columns(Vec<u64>)
+    EndSlide
+    FontSize(u64)
+    Include(str)
+    IncrementalLists(bool)
+    IncrementalTables(bool)
+    ToMiddle
+    ListItemLines(u64)
+    NewLines(u64)
+    NoFooter
+    Pause
+    ResetLayout
+    SkipSlide
+    Note(str)
+    Output(str)
+    Comment
+}
+
+pub fn SlideCommand.parse(text: str) -> SlideCommand fails { BadYaml } {
+    let tree = Tree.parse(text)?
+    if tree.text() is .Some(name) {
+        return match name {
+            "end_slide" => .EndSlide,
+            "jump_to_middle" => .ToMiddle,
+            "new_line" | "newline" => .NewLines(1),
+            "no_footer" => .NoFooter,
+            "pause" => .Pause,
+            "reset_layout" => .ResetLayout,
+            "skip_slide" => .SkipSlide,
+            other => fail bad("unknown command `${other}`"),
+        }
+    }
+    let keys = tree.keys()
+    if keys.len() != 1 { fail bad("expected a command") }
+    let value = tree.get(keys[0])
+    match keys[0] {
+        "alignment" => match value.text() ?? "" {
+            "left" => .Align(LEFT),
+            "center" => .Align(CENTER),
+            "right" => .Align(RIGHT),
+            other => fail bad("unknown alignment `${other}`"),
+        },
+        "bg_image" => {
+            let .Some(path) = value.get("path").text() else { fail bad("missing field `path`") }
+            let .Some(fit) = Fit.parse(value.get("fit").text() ?? "cover") else { fail bad("unknown fit") }
+            .Background(Background { path, fit, opacity: std.num.min(value.get("opacity").number() ?? 100, 100) })
+        }
+        "column" => .Column(number(value, std.u64.MAX)?),
+        "column_layout" => {
+            let .List(items) = value else { fail bad("expected a list of columns") }
+            let widths: Vec<u64> = []
+            for item in items { widths.push(number(item, 255)?) }
+            .Columns(widths)
+        }
+        "font_size" => .FontSize(number(value, 255)?),
+        "include" => .Include(words(value)?),
+        "incremental_lists" => .IncrementalLists(flag(value)?),
+        "incremental_tables" => .IncrementalTables(flag(value)?),
+        "list_item_newlines" => {
+            let count = number(value, 255)?
+            if count == 0 { fail bad("expected a number above zero") }
+            .ListItemLines(count)
+        }
+        "new_lines" | "newlines" => .NewLines(number(value, 4_294_967_295)?),
+        "speaker_note" => .Note(words(value)?),
+        "snippet_output" => .Output(words(value)?),
+        "comment" => {
+            let _ = words(value)?
+            .Comment
+        }
+        other => fail bad("unknown command `${other}`"),
+    }
+}
+
+priv fn bad(why: str) -> BadYaml { BadYaml { line: 1, why: why.clone() } }
+
+priv fn number(t: Tree, max: u64) -> u64 fails { BadYaml } {
+    let .Some(n) = t.number() else { fail bad("expected a number") }
+    if n > max { fail bad("${n} is too large") }
+    n
+}
+
+priv fn flag(t: Tree) -> bool fails { BadYaml } {
+    let .Some(b) = t.boolean() else { fail bad("expected `true` or `false`") }
+    b
+}
+
+priv fn words(t: Tree) -> str fails { BadYaml } {
+    let .Some(text) = t.string() else { fail bad("expected text") }
+    text
+}

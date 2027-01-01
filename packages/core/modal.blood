@@ -1,0 +1,85 @@
+/// The boxes shown over a slide: the list of slides, and the keys.
+namespace bloodpoint.core
+
+priv const NARROWEST: u64 = 12
+
+priv struct ModalBox { heading: str, rows: Vec<Vec<Text>>, width: u64 }
+
+priv fn ModalBox.new(heading: str, rows: [Vec<Text>]) -> ModalBox {
+    let width = std.num.max(NARROWEST, std.text.str_width(heading))
+    for row in rows { width = std.num.max(width, Line.new(row).width()) }
+    ModalBox { heading: heading.clone(), rows: rows.to_vec(), width }
+}
+
+priv fn border(left: str, width: u64, right: str) -> Vec<Op> {
+    [.Text { line: Line.new([Text.plain("${left}${repeated("─", width + 4)}${right}")]), align: LEFT }, .Break]
+}
+
+priv fn boxed(content: [Text], width: u64) -> Vec<Op> {
+    let pieces: Vec<Text> = [Text.plain("│  ")]
+    for piece in content { pieces.push(piece.clone()) }
+    let missing = width - Line.new(content).width()
+    pieces.push(Text.plain("${spaces(missing)}  │"))
+    [.Text { line: Line.new(pieces), align: LEFT }, .Break]
+}
+
+/// Draws rows `from..to` of the box.
+priv fn ModalBox.ops(m: ModalBox, look: Style, from: u64, to: u64) -> Vec<Op> {
+    let ops: Vec<Op> = [
+        .Box { width: m.width + 6, height: to - from + 4 },
+        .Colors { fg: look.fg, bg: look.bg },
+    ]
+    ops.append_cloned(border("┌", m.width, "┐"))
+    ops.append_cloned(boxed([Text.plain("${spaces((m.width - std.text.str_width(m.heading)) / 2)}${m.heading}")], m.width))
+    ops.append_cloned(border("├", m.width, "┤"))
+    for i in from..to { ops.append_cloned(boxed(m.rows[i], m.width)) }
+    ops.append_cloned(border("└", m.width, "┘"))
+    ops
+}
+
+/// The list of slides, with the current one marked. Shows as many as fit around it.
+pub fn Talk.slide_list(t: Talk, current: u64, screen: Screen) -> Vec<Op> {
+    let digits = "${t.slides.len()}".len()
+    let rows: Vec<Vec<Text>> = []
+    for i in 0..t.slides.len() {
+        let number = "${i + 1}"
+        let row: Vec<Text> = [Text.plain("${spaces(digits - number.len())}${number}: ")]
+        for piece in t.slides[i].title { row.push(piece.clone()) }
+        if i == current { for j in 0..row.len() { row[j].style.merge(t.theme.modal_selection) } }
+        rows.push(row)
+    }
+    let most = screen.size.height * 8 / 10
+    let from: u64 = 0
+    let to = rows.len()
+    if to > most {
+        from = if current > most / 2 { current - most / 2 } else { 0 }
+        from = std.num.min(from, rows.len() - most)
+        to = from + most
+    }
+    ModalBox.new("Slides", rows).ops(t.theme.modal, from, to)
+}
+
+/// The list of keys. Each row is what the keys do and how they are written.
+pub fn Talk.key_list(t: Talk, keys: [(str, Vec<str>)]) -> Vec<Op> {
+    let rows: Vec<Vec<Text>> = []
+    for (what, names) in keys {
+        let row: Vec<Text> = [Text { text: what.clone(), style: Style { bold: true } }, Text.plain(": ")]
+        for i in 0..names.len() {
+            if i > 0 { row.push(Text.plain(", ")) }
+            row.push(Text { text: names[i].clone(), style: Style { italics: true } })
+        }
+        rows.push(row)
+    }
+    ModalBox.new("Key bindings", rows).ops(t.theme.modal, 0, keys.len())
+}
+
+/// A box with a message, for when something is wrong.
+pub fn message_box(heading: str, message: str, look: Style, screen: Screen) -> Vec<Op> {
+    let room = std.num.max(screen.size.width, 20) - 8
+    let rows: Vec<Vec<Text>> = []
+    for line in message.lines() {
+        for row in Line.new([Text.plain(line)]).wrap(room) { rows.push(row.clone()) }
+    }
+    let most = std.num.max(screen.size.height, 6) - 5
+    ModalBox.new(heading, rows).ops(look, 0, std.num.min(rows.len(), most))
+}

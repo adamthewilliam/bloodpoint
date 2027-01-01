@@ -1,0 +1,121 @@
+/// Writes a talk to a file that can be opened without Bloodpoint.
+namespace bloodpoint.app
+
+/// Code that isn't done after this is left as it is then.
+priv const LONGEST_NS: u64 = 60_000_000_000
+
+/// Runs the code in a talk, for its output. There is only code to run if the presenter allowed it.
+priv fn run_all(
+    mut talk: bloodpoint.core.Talk,
+    folder: str,
+) -> Vec<bloodpoint.core.RunState> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let runner = bloodpoint.runner.Runner.new(talk.runs.len(), folder)
+    let size = bloodpoint.core.Size { width: 80, height: 24 }
+    for i in 0..talk.runs.len() {
+        // Someone has to be there to answer these.
+        if talk.runs[i].kind == .Handover { continue }
+        // Without `-x`, exports just show the code.
+        if talk.runs[i].kind == .Disabled && !talk.runs[i].automatic { continue }
+        runner.start(i, talk.runs[i], size)
+    }
+    let end = std.perf.now_ns() + LONGEST_NS
+    while runner.is_busy() && std.perf.now_ns() < end {
+        for (run, bytes) in runner.poll(size).images { runner.states[run].image = talk.add_image(bytes.clone()) }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    runner.close()
+}
+
+priv fn open_talk(plan: Plan) -> bloodpoint.core.Talk needs { std.sys.Fs } fails { Stop } {
+    let setup = plan.setup.clone()
+    // Not every terminal can show large letters, but files can.
+    setup.options.font_size_supported = true
+    provide { bloodpoint.runner.Files.Disk } {
+        bloodpoint.core.Talk.open(plan.path, setup) catch { bloodpoint.core.DeckError { line, why, file, .. } => {
+            fail Stop { why: "${if file.is_empty() { plan.path.clone() } else { file }}, line ${line}: ${why}" }
+        } }
+    }
+}
+
+/// Writes the talk as one HTML file. Returns what the presenter should know about it.
+pub fn export_html(plan: Plan, out: str) -> Vec<str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, pty.PtySys, std.os.Libc
+} fails { Stop } {
+    let talk = open_talk(plan)?
+    let runs = run_all(mut talk, bloodpoint.core.folder(plan.path))
+    let page = bloodpoint.web.page(talk, runs, talk.name(plan.path), plan.settings.transition)
+    std.sys.write_text(out, page.html) catch { std.sys.IoError { .. } => fail Stop { why: "could not write ${out}" } }
+    misfits_of(page.overflows)
+}
+
+/// The numbers of a letter, for the ones that can't be seen in every terminal.
+priv fn codes(letter: str) -> str {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < letter.len() {
+        let c = std.text.decode_char(letter, at)
+        at += c.len
+        let code = std.bytes.Bytes.new()
+        code.push_hex(c.c.to_u64(), 4, .Upper)
+        out.push("U+${std.text.from_utf8_lossy(code.view_of())}")
+    }
+    std.text.join(out, " ")
+}
+
+/// One line for each slide, with the first few letters.
+priv fn missing_letters(missing: [(u64, str)]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < missing.len() {
+        let slide = missing[i].0
+        let some: Vec<str> = []
+        let count: u64 = 0
+        while i < missing.len() && missing[i].0 == slide {
+            if count < 5 { some.push("${missing[i].1} (${codes(missing[i].1)})") }
+            count += 1
+            i += 1
+        }
+        let more = if count > 5 { " and ${count - 5} more" } else { "" }
+        out.push("slide ${slide + 1} has letters that no font on this computer can draw, so they are empty boxes: ${std.text.join(some, ", ")}${more}")
+    }
+    out
+}
+
+priv fn misfits_of(all: Vec<bloodpoint.core.Overflow>) -> Vec<str> {
+    all.map { o => "slide ${o.slide + 1} doesn't fit: ${o.rows} more rows are needed" }
+}
+
+/// Fonts that some computers have, for letters that the built-in font lacks: Chinese, Japanese,
+/// Korean, other scripts, and emoji.
+priv const FONTS: [str; 9] = [
+    "/System/Library/Fonts/Apple Color Emoji.ttc",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/unifont/unifont.ttf",
+]
+
+/// Writes the talk as a PDF. Returns what the presenter should know about it.
+pub fn export_pdf(plan: Plan, out: str) -> Vec<str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, pty.PtySys, std.os.Libc
+} fails { Stop } {
+    let talk = open_talk(plan)?
+    let runs = run_all(mut talk, bloodpoint.core.folder(plan.path))
+    let name = talk.name(plan.path)
+    let every_step = plan.settings.export_steps
+    let result = bloodpoint.pdf.pdf(talk, runs, name, bloodpoint.pdf.Options { every_step })
+    if !result.missing.is_empty() {
+        // These are large, so they are only read when something needs them.
+        let fonts: Vec<Vec<u8>> = []
+        for path in FONTS { if (try std.sys.Fs.read(path)) is .Ok(bytes) { fonts.push(bytes) } }
+        if !fonts.is_empty() { result = bloodpoint.pdf.pdf(talk, runs, name, bloodpoint.pdf.Options { every_step, fonts }) }
+    }
+    std.sys.Fs.write(out, result.bytes) catch { std.sys.IoError { .. } => fail Stop { why: "could not write ${out}" } }
+    let warnings = misfits_of(result.overflows)
+    warnings.append_move(missing_letters(result.missing))
+    warnings
+}

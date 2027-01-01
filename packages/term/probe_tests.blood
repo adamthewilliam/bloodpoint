@@ -1,0 +1,15 @@
+namespace bloodpoint.term
+
+test "answers from real terminals" {
+    let kitty = "\u{1b}_Gi=31;OK\u{1b}\\\u{1b}]11;rgb:1e1e/1e1e/2e2e\u{1b}\\\u{1b}[1;3R\u{1b}[1;2R\u{1b}[?62;c"
+    assert Answers.read(kitty) == Answers { kitty: true, font_sizes: true, small_text: true, light: .Some(false) }
+    let xterm = "\u{1b}]11;rgb:ffff/ffff/ffff\u{7}\u{1b}[1;1R\u{1b}[1;1R\u{1b}[?64;1;2;4;22c"
+    assert Answers.read(xterm) == Answers { sixel: true, light: .Some(true) }
+    assert Answers.read("\u{1b}[?1;2c") == Answers {}
+}
+
+test "a terminal has answered once it says what it is" {
+    assert !is_answered("\u{1b}_Gi=31;OK\u{1b}\\")
+    assert !is_answered("\u{1b}[?62;4")
+    assert is_answered("\u{1b}[?62;4c")
+}

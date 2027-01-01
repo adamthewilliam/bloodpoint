@@ -1,0 +1,50 @@
+namespace bloodpoint.app
+
+priv fn plan_of(path: str) -> Plan {
+    let bindings = bloodpoint.core.Bindings.new(bloodpoint.core.Keys {}) catch { bloodpoint.core.BadKeys { .. } => bloodpoint.core.Bindings { all: [] } }
+    Plan {
+        path: path.clone(), setup: bloodpoint.core.Setup {}, settings: Settings {}, bindings, abilities: bloodpoint.term.Abilities {},
+        watch: false, presenter: false, validate_overflows: false, link: .None, themes: .None, find_protocol: false,
+    }
+}
+
+test "every planted problem is found, on its own line" {
+    let deck: Vec<str> = [
+        "---", "title: hi", "nonsense: 3", "---", "",
+        "One", "===", "", "![](missing.png)", "", "<!-- nope -->", "", "```rust +what", "fn main() {}", "```", "",
+        "<!-- column: 7 -->", "", "<!-- end_slide -->", "", "Two", "===", "", "<!-- new_lines: 50 -->", "", "far down", "", "<!-- end_slide -->", "", "fine",
+    ]
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        std.sys.Fs.make_dir_all("/talk")?
+        std.sys.Fs.write("/talk/deck.md", std.bytes.of_str(std.text.join(deck, "\n")))?
+        let problems = check(plan_of("/talk/deck.md"), bloodpoint.core.Size { width: 80, height: 24 })?
+        let places = problems.map { p => p.split(" ")[0].clone() }
+        for line in ["9", "11", "13", "17"] { assert places.contains("/talk/deck.md:${line}:") }
+        assert problems.any { p => p.starts_with("slide 2 needs") }
+        assert problems.len() == 6
+    }
+}
+
+test "a good deck has no problems" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        std.sys.Fs.make_dir_all("/talk")?
+        std.sys.Fs.write("/talk/deck.md", std.bytes.of_str("One\n===\n\nhi\n"))?
+        assert check(plan_of("/talk/deck.md"), bloodpoint.core.Size { width: 80, height: 24 })?.is_empty()
+    }
+}
+
+test "exported files have large letters" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        std.sys.Fs.make_dir_all("/talk")?
+        std.sys.Fs.write("/talk/deck.md", std.bytes.of_str("<!-- font_size: 3 -->\n\nHuge\n"))?
+        let talk = open_talk(plan_of("/talk/deck.md"))?
+        let frame = talk.draw(bloodpoint.core.At {}, bloodpoint.core.Screen.new(bloodpoint.core.Size { width: 80, height: 24 }), [], [])?
+        assert frame.cells.any { c => c.style.size == 3 }
+    }
+}
+
+test "missing letters are named once for each slide" {
+    let missing: Vec<(u64, str)> = [(0, "漢"), (2, "a"), (2, "b"), (2, "c"), (2, "d"), (2, "e"), (2, "f")]
+    let lines = missing_letters(missing)
+    assert lines.len() == 2 && lines[0].contains("slide 1") && lines[0].contains("漢 (U+6F22)") && lines[1].ends_with("e (U+0065) and 1 more")
+}

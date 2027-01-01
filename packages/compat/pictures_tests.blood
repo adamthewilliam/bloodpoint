@@ -1,0 +1,20 @@
+namespace bloodpoint.compat.pictures
+
+test "diagrams still look the same" {
+    provide { std.sys.Host } {
+        let all = draw_all()?
+        assert all.len() == 6
+        for i in 0..all.len() {
+            let now = image.decode(all[i], image.Caps.default())?
+            let then = image.decode(std.sys.Fs.read("compat/pictures/${i + 1}.png")?, image.Caps.default())?
+            assert now.w == then.w && now.h == then.h
+            // Other processors round a little differently.
+            let different: u64 = 0
+            for p in 0..now.pixels.len() {
+                let (a, b) = (now.pixels[p], then.pixels[p])
+                if (if a > b { a - b } else { b - a }) > 8 { different += 1 }
+            }
+            if different * 1000 > now.pixels.len() { std.test.fail_msg("picture ${i + 1} has changed") }
+        }
+    }
+}

@@ -1,0 +1,76 @@
+/// Finds what is wrong with a deck before anyone sees it.
+namespace bloodpoint.app
+
+priv const MOST: u64 = 100
+
+/// Every problem as `deck.md:12: what is wrong`, and every slide that doesn't fit on `size`.
+pub fn check(plan: Plan, size: bloodpoint.core.Size) -> Vec<str> needs { std.sys.Fs } fails { Stop } {
+    let text = std.sys.Fs.read_text(plan.path) catch { _ => fail Stop { why: "could not read ${plan.path}" } }
+    let problems: Vec<str> = []
+    let lines = text.lines().map { l => l.clone() }
+    for _ in 0..MOST {
+        let result = try {
+            provide { bloodpoint.runner.Files.Disk } { bloodpoint.core.Talk.read(plan.path, std.text.join(lines, "\n"), plan.setup)? }
+        }
+        match result {
+            .Ok(talk) => {
+                problems.append_move(misfits(talk, size))
+                return problems
+            }
+            .Err(e) => {
+                let elsewhere = !e.file.is_empty() && e.file != plan.path
+                problems.push("${if elsewhere { e.file } else { plan.path }}:${e.line}: ${e.why}")
+                // Leaves out what is wrong and reads the rest. That isn't possible in other files.
+                if elsewhere || !leave_out(mut lines, e.line) { return problems }
+            }
+        }
+    }
+    problems
+}
+
+priv fn misfits(talk: bloodpoint.core.Talk, size: bloodpoint.core.Size) -> Vec<str> {
+    let out: Vec<str> = []
+    for slide in 0..talk.slides.len() {
+        let at = bloodpoint.core.At { slide, step: talk.slides[slide].steps() - 1 }
+        let hidden = talk.hidden_rows(at, bloodpoint.core.Screen.new(size), []) catch {
+            bloodpoint.core.TooSmall { why } => {
+                out.push("slide ${slide + 1}: ${why}")
+                continue
+            }
+        }
+        if hidden > 0 { out.push("slide ${slide + 1} needs ${hidden} more rows than fit on ${size.width}x${size.height}") }
+    }
+    out
+}
+
+/// Blanks the element that starts on a line, so that every other line keeps its number.
+/// Returns whether anything changed.
+priv fn leave_out(mut lines: Vec<str>, line: u64) -> bool {
+    if line == 0 || line > lines.len() { return false }
+    let first = line - 1
+    // The settings at the top only make sense as a whole.
+    if lines[0].trim() == "---" {
+        let end: u64 = 1
+        while end < lines.len() && lines[end].trim() != "---" { end += 1 }
+        if first <= end && end < lines.len() {
+            for i in 0..end + 1 { lines[i] = "" }
+            return true
+        }
+    }
+    let text = lines[first].trim().clone()
+    if text.is_empty() { return false }
+    if text.starts_with("```") {
+        // The code itself is fine. Only what is written after the language can be wrong.
+        let plain = if text.contains(" ") { text.split(" ")[0].clone() } else { "```" }
+        if plain == text { return false }
+        lines[first] = plain
+        return true
+    }
+    let i = first
+    while text.starts_with("<!--") && !lines[i].contains("-->") && i + 1 < lines.len() {
+        lines[i] = ""
+        i += 1
+    }
+    lines[i] = ""
+    true
+}

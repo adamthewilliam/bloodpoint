@@ -1,0 +1,1035 @@
+/// Reads Markdown into the elements a slide can hold.
+///
+/// `md` finds the blocks and inline markup. This adds what the reference program supports beyond it: front
+/// matter, alerts, footnotes, superscript, wiki links and `>>>` quotes.
+namespace bloodpoint.core
+
+/// Something in a deck that can't be shown, and where it is. Lines and columns start at 1.
+@derive(Eq, Show)
+pub struct DeckError {
+    line: u64
+    column: u64
+    why: str
+    /// The file it is in, when that isn't the deck itself.
+    file: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct Position { line: u64, column: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Marker {
+    Bullet
+    Period(u64)
+    Paren(u64)
+}
+
+@derive(Eq, Show)
+pub struct ListItem { depth: u64, marker: Marker, text: Vec<RawText> }
+
+@derive(Copy, Eq, Show)
+pub enum ColumnAlign { Left, Center, Right }
+
+@derive(Eq, Show)
+pub struct Table { header: Vec<Vec<RawText>>, align: Vec<ColumnAlign>, rows: Vec<Vec<Vec<RawText>>> }
+
+@derive(Copy, Eq, Show)
+pub enum AlertKind { Note, Tip, Important, Warning, Caution }
+
+@derive(Eq, Show)
+pub enum Element {
+    FrontMatter(str)
+    /// A title underlined with `===` or `---`, one entry per line.
+    Title(Vec<Vec<RawText>>)
+    Heading { level: u64, text: Vec<RawText> }
+    Paragraph(Vec<Vec<RawText>>)
+    Image { path: str, title: str }
+    /// Nested lists are part of the outermost one.
+    List(Vec<ListItem>)
+    Code { info: str, code: str }
+    Table(Table)
+    Rule
+    Comment(str)
+    Quote(Vec<Vec<RawText>>)
+    Alert { kind: AlertKind, title: Option<str>, lines: Vec<Vec<RawText>> }
+    Footnote(Vec<RawText>)
+}
+
+@derive(Eq, Show)
+pub struct Placed { element: Element, at: Position }
+
+// --- Source preparation -------------------------------------------------------------------------
+
+/// The text given to `md`, and the original line of each of its lines.
+priv struct Prepared { text: str, lines: Vec<u64>, footnotes: Vec<str> }
+
+priv fn fence_of(line: str) -> Option<(u8, u64)> {
+    let at: u64 = 0
+    while at < line.len() && at < 4 && line.byte(at) == ' ' { at += 1 }
+    if at > 3 || at >= line.len() { return .None }
+    let mark = line.byte(at)
+    if mark != '`' && mark != '~' { return .None }
+    let run: u64 = 0
+    while at + run < line.len() && line.byte(at + run) == mark { run += 1 }
+    if run < 3 { return .None }
+    // A backtick fence can't have backticks after it, or it would be inline code.
+    if mark == '`' && line[at + run..].contains("`") { return .None }
+    .Some((mark, run))
+}
+
+/// The name in a line such as `[^name]: text`.
+priv fn footnote_name(line: str) -> Option<str> {
+    let indent: u64 = 0
+    while indent < line.len() && line.byte(indent) == ' ' { indent += 1 }
+    if indent > 3 || !line[indent..].starts_with("[^") { return .None }
+    let end = line.find("]:") catch { std.NotFound { .. } => return .None }
+    if end < indent + 3 { return .None }
+    let name = line[indent + 2..end]
+    if name.contains(" ") || name.contains("]") || name.contains("\t") { return .None }
+    .Some(name.clone())
+}
+
+/// Rewrites what `md` doesn't know into Markdown it does, keeping track of line numbers.
+priv fn prepare(lines: [str], first_line: u64) -> Prepared {
+    let out = Prepared { text: "", lines: [], footnotes: [] }
+    let fence: Option<(u8, u64)> = .None
+    let quote: u64 = 0
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        let number = first_line + i
+        if fence is .Some(open) {
+            let (mark, run) = open
+            if fence_of(line) is .Some(close) {
+                let (m, r) = close
+                let rest = line.trim()
+                if m == mark && r >= run && rest.len() == r { fence = .None }
+            }
+        } else if fence_of(line) is .Some(open) {
+            fence = .Some(open)
+        } else {
+            let trimmed = line.trim()
+            if trimmed.len() >= 3 && only(trimmed, '>') && (quote == 0 || trimmed.len() == quote) && line.starts_with(">") {
+                quote = if quote == 0 { trimmed.len() } else { 0 }
+                push_line(mut out, "", number)
+                continue
+            }
+            if footnote_name(line) is .Some(name) {
+                // Escaped so that `md` doesn't take it for a link definition.
+                out.footnotes.push(name.clone())
+                push_line(mut out, "", number)
+                push_line(mut out, "\\${line.trim()}", number)
+                continue
+            }
+        }
+        if quote > 0 { push_line(mut out, "> ${line}", number) } else { push_line(mut out, line, number) }
+    }
+    out
+}
+
+priv fn push_line(mut p: Prepared, line: str, number: u64) {
+    p.text.push(line)
+    p.text.push("\n")
+    p.lines.push(number)
+}
+
+priv fn only(text: str, byte: u8) -> bool {
+    for i in 0..text.len() { if text.byte(i) != byte { return false } }
+    true
+}
+
+// --- Events copied out of `md` ------------------------------------------------------------------
+
+/// An inline event with its own copy of the text.
+@derive(Eq, Show)
+priv enum Ev {
+    Text(str)
+    Code(str)
+    Html(str)
+    /// A link written as `<url>`.
+    Url { shown: str, target: str }
+    Open(md.Tag)
+    Close
+    Link { url: str, title: str }
+    EndLink
+    Image { url: str, title: str }
+    EndImage
+    Soft
+    Hard
+    /// Around a superscript.
+    Raise
+    Lower
+}
+
+priv enum Block {
+    /// The first line of an alert, right after the quote that holds it.
+    AlertTitle { kind: AlertKind, title: Option<str> }
+    Footnote { name: str, text: Vec<Ev> }
+    Quote(u64)
+    EndQuote(u64)
+    Item { marker: Marker, first: bool, offset: u64 }
+    EndItem
+    EndList(u64)
+    Heading { level: u64, underlined: bool, text: Vec<Ev> }
+    Para { text: Vec<Ev>, task: str }
+    Rule
+    Code { fenced: bool, info: str, code: str }
+    Html(str)
+    Table { header: Vec<Vec<Ev>>, align: Vec<ColumnAlign>, rows: Vec<Vec<Vec<Ev>>> }
+}
+
+priv struct PlacedBlock { block: Block, at: Position }
+
+// Some characters are swapped for private ones while `md` reads the text, and swapped back after:
+// escaped `^` and `[`, which must not start a superscript, footnote or wiki link, because `md` drops
+// the backslash. And the ones that make `md` see a link in a bare address, which is plain text here.
+priv const CARET: str = "\u{e000}"
+priv const BRACKET: str = "\u{e001}"
+priv const COLON: str = "\u{e002}"
+priv const DOT: str = "\u{e003}"
+priv const AT: str = "\u{e004}"
+
+priv fn protect(raw: str) -> str {
+    let text = raw.replace("\\^", CARET).replace("\\[", BRACKET)
+    if !text.contains("://") && !text.contains("@") && !text.lower().contains("www.") { return text }
+    let out = ""
+    // Where the current `<...>` ends. An address in there is a link.
+    let link_end: u64 = 0
+    for at in 0..text.len() {
+        let c = text.byte(at)
+        if c == '<' && at >= link_end { link_end = angle_end(text, at) }
+        let angle = at < link_end
+        if !angle && c == ':' && text[at..].starts_with("://") {
+            out.push(COLON)
+        } else if !angle && c == '.' && at >= 3 && text.is_char_boundary(at - 3) && text[at - 3..at].lower() == "www" {
+            out.push(DOT)
+        } else if !angle && c == '@' {
+            out.push(AT)
+        } else if text.is_char_boundary(at) {
+            out.push(text[at..at + std.text.decode_char(text, at).len])
+        }
+    }
+    out
+}
+
+/// Where the `<` at `at` is closed, or `at` when it isn't by the end of the word.
+priv fn angle_end(text: str, at: u64) -> u64 {
+    for i in at + 1..text.len() {
+        let c = text.byte(i)
+        if c == '>' { return i }
+        if c == '<' || c <= ' ' { return at }
+    }
+    at
+}
+
+priv fn restore(text: str) -> str { restore_address(text.replace(CARET, "^").replace(BRACKET, "[")) }
+priv fn restore_code(text: str) -> str { restore_address(text.replace(CARET, "\\^").replace(BRACKET, "\\[")) }
+priv fn restore_address(text: str) -> str { text.replace(COLON, ":").replace(DOT, ".").replace(AT, "@") }
+
+priv fn lossy(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+priv fn copy_event(ev: md.Inline, mut out: Vec<Ev>) {
+    match ev {
+        .Text { text } => push_text(mut out, lossy(text)),
+        .Code { text } => out.push(.Code(restore_code(lossy(text)))),
+        .Html { text } => out.push(.Html(restore(lossy(text)))),
+        .Autolink { kind, text, .. } => {
+            let url = restore(lossy(text))
+            let target = if kind is .Email { "mailto:${url}" } else { url.clone() }
+            out.push(.Url { shown: url, target })
+        }
+        .Open { tag } => out.push(.Open(tag)),
+        .Close { .. } => out.push(.Close),
+        .Link { dest, title, .. } => out.push(.Link { url: restore(lossy(dest)), title: restore(optional(title)) }),
+        .EndLink => out.push(.EndLink),
+        .Image { dest, title, .. } => out.push(.Image { url: restore(lossy(dest)), title: restore(optional(title)) }),
+        .EndImage => out.push(.EndImage),
+        .Break { kind } => out.push(if kind is .Hard { Ev.Hard } else { Ev.Soft }),
+    }
+}
+
+priv fn optional(title: Option<[u8]>) -> str { if title is .Some(t) { lossy(t) } else { "" } }
+
+/// Neighboring pieces of text are joined, so that markup in them can be found.
+priv fn push_text(mut out: Vec<Ev>, text: str) {
+    let last = out.len()
+    if last > 0 && out[last - 1] is .Text(before) {
+        out[last - 1] = .Text("${before}${text}")
+    } else {
+        out.push(.Text(text.clone()))
+    }
+}
+
+priv fn inline_events(mut inlines: md.Inlines, raw: [u8]) -> Vec<Ev> {
+    let out: Vec<Ev> = []
+    let source = protect(lossy(raw))
+    inlines.parse(std.bytes.of_str(source)) { ev => copy_event(ev, mut out) }
+    out
+}
+
+priv fn cell_events(mut inlines: md.Inlines, raw: [u8]) -> Vec<Ev> {
+    let out: Vec<Ev> = []
+    let source = protect(lossy(raw))
+    inlines.parse_cell(std.bytes.of_str(source)) { ev => copy_event(ev, mut out) }
+    out
+}
+
+priv fn blocks(source: Prepared) -> Vec<PlacedBlock> {
+    let out: Vec<PlacedBlock> = []
+    let starts: Vec<u64> = [0]
+    for i in 0..source.text.len() { if source.text.byte(i) == '\n' { starts.push(i + 1) } }
+    let line: u64 = 0
+    let task = ""
+    let raw = std.bytes.of_str(source.text)
+    md.parse_events(source.text, .Gfm) { batch, mut inlines =>
+        for i in 0..batch.events.len() {
+            let start = batch.sources[i].start
+            while line > 0 && starts[line] > start { line -= 1 }
+            while line + 1 < starts.len() && starts[line + 1] <= start { line += 1 }
+            let number = if line < source.lines.len() { source.lines[line] } else { 1u64 }
+            let at = Position { line: number, column: start - starts[line] + 1 }
+            let opening = if start < raw.len() { raw[start] } else { 0u8 }
+            let block: Block = match batch.events[i] {
+                .Quote { count } => .Quote(count),
+                .EndQuote { count } => .EndQuote(count),
+                .EndItem => .EndItem,
+                .EndList { count, .. } => .EndList(count),
+                .Rule => .Rule,
+                .Raw { text } => .Html(lossy(text.slice(batch.text))),
+                .Heading { level, text } => .Heading {
+                    level,
+                    underlined: opening != '#',
+                    text: inline_events(mut inlines, text.slice(batch.text)),
+                },
+                .Para { text, .. } => {
+                    let written_bytes = text.slice(batch.text)
+                    let mark = std.mem.replace(mut task, "")
+                    let written = lossy(written_bytes)
+                    let in_quote = out.len() > 0 && out[out.len() - 1].block is .Quote(1)
+                    if footnote(written) is .Some(note) {
+                        let (name, rest) = note
+                        .Footnote { name: name.clone(), text: inline_events(mut inlines, std.bytes.of_str(rest)) }
+                    } else if in_quote && alert_title(written) is .Some(kind) {
+                        let first = written.lines()[0].clone()
+                        let title = first[(first.find("]") ?? 0) + 1..].trim()
+                        out.push(PlacedBlock {
+                            block: .AlertTitle { kind, title: if title.is_empty() { .None } else { .Some(title) } },
+                            at,
+                        })
+                        if written.len() <= first.len() { continue }
+                        .Para { text: inline_events(mut inlines, std.bytes.of_str(written[first.len() + 1..])), task: mark }
+                    } else {
+                        .Para { text: inline_events(mut inlines, written_bytes), task: mark }
+                    }
+                }
+                .Code { info, text } => .Code {
+                    fenced: opening == '`' || opening == '~',
+                    info: lossy(info.slice(batch.text)).trim(),
+                    code: lossy(text.slice(batch.text)),
+                },
+                .Item { kind, position, task: state } => {
+                    let end = std.num.min(raw.len(), batch.sources[i].end)
+                    task = task_text(state, lossy(raw[start..end]))
+                    let marker: Marker = match kind {
+                        .Bullet => .Bullet,
+                        .Ordered { start: n } => written_marker(source.text, start, n),
+                    }
+                    .Item { marker, first: position is .First { .. }, offset: start - starts[line] }
+                }
+                .Table { text, layout } => table_block(mut inlines, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body),
+            }
+            out.push(PlacedBlock { block, at })
+        }
+    }
+    out
+}
+
+/// `md` takes the box off a task. The reference program shows it as written.
+priv fn task_text(state: md.TaskState, source: str) -> str {
+    match state {
+        .None => "",
+        .Unchecked => "[ ] ",
+        .Checked => if source.contains("[X]") { "[X] " } else { "[x] " },
+    }
+}
+
+/// The number as it was written. Markdown itself would count up from the first one.
+priv fn written_marker(text: str, from: u64, counted: u64) -> Marker {
+    let at = from
+    while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+    let n = std.num.parse_u64(text[from..at]) catch { std.Malformed { .. } | std.Overflow => counted }
+    if at < text.len() && text.byte(at) == ')' { .Paren(n) } else { .Period(n) }
+}
+
+priv fn table_block(mut inlines: md.Inlines, text: [u8], columns: [md.TableColumn], body: u64) -> Block {
+    let header: Vec<Vec<Ev>> = []
+    let align: Vec<ColumnAlign> = []
+    for c in columns {
+        header.push(cell_events(mut inlines, c.cell.slice(text)))
+        align.push(match c.align { .None | .Left => ColumnAlign.Left, .Center => ColumnAlign.Center, .Right => ColumnAlign.Right })
+    }
+    let rows: Vec<Vec<Vec<Ev>>> = []
+    let at = body
+    while at < text.len() {
+        let end = at
+        while end < text.len() && text[end] != '\n' { end += 1 }
+        let line = text[at..end]
+        at = end + 1
+        let cells: Vec<md.Span> = []
+        md.split_table_row(line, mut cells)
+        let row: Vec<Vec<Ev>> = []
+        // Rows always have as many cells as the header.
+        for i in 0..columns.len() {
+            row.push(if i < cells.len() { cell_events(mut inlines, cells[i].slice(line)) } else { [] })
+        }
+        rows.push(row)
+    }
+    .Table { header, align, rows }
+}
+
+/// The name and text of a paragraph that `prepare` marked as a footnote.
+priv fn footnote(raw: str) -> Option<(str, str)> {
+    if !raw.starts_with("\\[^") { return .None }
+    let end = raw.find("]:") catch { std.NotFound { .. } => return .None }
+    .Some((raw[3..end].clone(), raw[end + 2..].trim()))
+}
+
+priv fn alert_title(raw: str) -> Option<AlertKind> {
+    let kinds: [(str, AlertKind); 5] = [
+        ("[!note]", .Note), ("[!tip]", .Tip), ("[!important]", .Important), ("[!warning]", .Warning), ("[!caution]", .Caution),
+    ]
+    let lower = std.text.ascii_lower_str(raw)
+    for (tag, kind) in kinds { if lower.starts_with(tag) { return .Some(kind) } }
+    .None
+}
+
+// --- Inline text --------------------------------------------------------------------------------
+
+/// What a paragraph turns into.
+@derive(Eq, Show)
+priv enum Piece {
+    Line(Vec<RawText>)
+    Image { path: str, title: str }
+    Break
+}
+
+priv struct Pieces { done: Vec<Piece>, pending: Vec<RawText> }
+
+priv fn Pieces.flush(mut p: Pieces) {
+    let line = std.mem.replace(mut p.pending, [])
+    if !line.is_empty() { p.done.push(.Line(line)) }
+}
+
+/// How inline text is read, which depends on where it is.
+@derive(Copy)
+priv struct InlineRules {
+    /// Whether each line in the source stays a line of its own.
+    keep_lines: bool
+    /// Whether images are shown as their source text.
+    images_as_text: bool
+}
+
+@derive(Copy, Eq)
+priv enum HtmlTag { Span, Sup }
+
+/// One level of nested markup: its own style, and any HTML tags open inside it.
+priv struct Level { base: RawStyle, tags: Vec<(HtmlTag, RawStyle)>, link: Option<(str, str)>, empty: bool }
+
+priv fn Level.style(l: Level) -> RawStyle {
+    let style = l.base.clone()
+    for (_, extra) in l.tags { style.merge(extra) }
+    style
+}
+
+priv fn deck_error(at: Position, why: str) -> DeckError {
+    DeckError { line: at.line, column: at.column, why: why.clone() }
+}
+
+priv fn read_inline(written: [Ev], rules: InlineRules, footnotes: Vec<str>, at: Position, mut out: Pieces) fails { DeckError } {
+    let events = raise(written)
+    let raised: u64 = 0
+    let levels: Vec<Level> = [Level { base: RawStyle {}, tags: [], link: .None, empty: true }]
+    let i: u64 = 0
+    while i < events.len() {
+        let top = levels.len() - 1
+        let style = levels[top].style()
+        if raised > 0 { style.superscript = true }
+        if !(events[i] is .Close | .EndLink) { levels[top].empty = false }
+        match events[i] {
+            .Text(text) => expand(text, style, footnotes, mut out.pending),
+            .Code(text) => out.pending.push(RawText { text: text.clone(), style: RawStyle { code: true } }),
+            .Url { shown, target } => {
+                out.pending.push(RawText { text: shown.clone(), style: RawStyle { bold: true } })
+                push_target(target, "", true, mut out.pending)
+            }
+            .Open(tag) => {
+                match tag {
+                    .Em => { style.italics = true }
+                    .Strong => { style.bold = true }
+                    .Del => { style.strikethrough = true }
+                }
+                levels.push(Level { base: style, tags: [], link: .None, empty: true })
+            }
+            .Close => { let _ = levels.pop() ?? Level { base: RawStyle {}, tags: [], link: .None, empty: true } }
+            .Link { url, title } => {
+                levels.push(Level { base: RawStyle { bold: true }, tags: [], link: .Some((url.clone(), title.clone())), empty: true })
+            }
+            .EndLink => {
+                let level = levels.pop() ?? Level { base: RawStyle {}, tags: [], link: .None, empty: true }
+                if level.link is .Some(link) {
+                    let (url, title) = link
+                    push_target(url, title, !level.empty, mut out.pending)
+                }
+            }
+            .Image { url, title } => {
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    fail deck_error(at, "external URLs are not supported in image tags")
+                }
+                let alt = ""
+                i += 1
+                while i < events.len() && !(events[i] is .EndImage) {
+                    match events[i] {
+                        .Text(text) | .Code(text) => alt.push(restore(text)),
+                        .Soft | .Hard => alt.push(" "),
+                        _ => {}
+                    }
+                    i += 1
+                }
+                if rules.images_as_text {
+                    out.pending.push(RawText.plain("![${title}](${url})"))
+                } else {
+                    out.flush()
+                    out.done.push(.Image { path: url.clone(), title: alt })
+                }
+            }
+            .EndImage => {}
+            .Soft => if rules.keep_lines { out.flush() } else { out.pending.push(RawText { text: " ", style }) },
+            .Hard => {
+                out.flush()
+                out.done.push(.Break)
+            }
+            .Html(text) => read_html(text, at, mut levels[top].tags)?,
+            .Raise => { raised += 1 }
+            .Lower => { raised -= 1 }
+        }
+        i += 1
+    }
+}
+
+priv fn push_target(url: str, title: str, labeled: bool, mut out: Vec<RawText>) {
+    if labeled { out.push(RawText.plain(" (")) }
+    out.push(RawText { text: url.clone(), style: RawStyle { italics: true, underlined: true } })
+    if !title.is_empty() {
+        out.push(RawText.plain(" \""))
+        out.push(RawText { text: title.clone(), style: RawStyle { italics: true } })
+        out.push(RawText.plain("\""))
+    }
+    if labeled { out.push(RawText.plain(")")) }
+}
+
+/// Adds text, finding `[^footnote]` and `[[wiki links]]` in it.
+priv fn expand(text: str, style: RawStyle, footnotes: Vec<str>, mut out: Vec<RawText>) {
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let rest = text[at..]
+        let end: Option<u64> = if rest.starts_with("[[") {
+            find_after(rest, "]]", 2)
+        } else if rest.starts_with("[^") {
+            find_after(rest, "]", 2)
+        } else {
+            .None
+        }
+        if end is .Some(stop) {
+            let found: Option<(RawText, u64)> = if rest.starts_with("[[") {
+                let inner = rest[2..stop]
+                // The title before the pipe, if there is one, isn't shown.
+                let url = if find_after(inner, "|", 0) is .Some(pipe) { inner[pipe + 1..].clone() } else { inner.clone() }
+                Option.Some((RawText { text: restore(url), style: RawStyle { italics: true, underlined: true } }, stop + 2))
+            } else if rest.starts_with("[^") {
+                let name = rest[2..stop].clone()
+                if footnotes.contains(name) {
+                    let note = RawStyle { fg: style.fg.clone(), bg: style.bg.clone(), superscript: true }
+                    Option.Some((RawText { text: restore(name), style: note }, stop + 1))
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            if found is .Some(hit) {
+                let (piece, used) = hit
+                if at > from { out.push(RawText { text: restore(text[from..at].clone()), style: style.clone() }) }
+                out.push(piece.clone())
+                at += used
+                from = at
+                continue
+            }
+        }
+        at += std.text.decode_char(text, at).len
+    }
+    if at > from { out.push(RawText { text: restore(text[from..at].clone()), style: style.clone() }) }
+}
+
+/// What is on either side of a `^`. A `^` only starts or ends something when it touches it, so there
+/// is a superscript in `a ^b^ c` but not in `a ^ b ^ c`.
+@derive(Copy, Eq)
+priv enum Side { Space, Mark, Letter }
+
+priv fn side(c: u32) -> Side {
+    if c <= 32 { return .Space }
+    let ascii_mark = c < 48 || c > 57 && c < 65 || c > 90 && c < 97 || c > 122 && c < 127
+    // Symbols, our own private characters, wide punctuation and emoji.
+    if ascii_mark || c >= 0x2000 && c < 0x2c00 || c >= 0x3000 && c < 0x3040 || c >= 0xe000 && c < 0xe010 || c >= 0x1f000 { .Mark } else { .Letter }
+}
+
+priv fn side_before(out: [Ev], text: str, at: u64) -> Side {
+    if at > 0 {
+        let from = at - 1
+        while !text.is_char_boundary(from) { from -= 1 }
+        return side(std.text.decode_char(text, from).c)
+    }
+    if out.is_empty() { return .Space }
+    if out[out.len() - 1] is .Soft | .Hard { .Space } else { .Mark }
+}
+
+priv fn side_after(events: [Ev], i: u64, text: str, at: u64) -> Side {
+    if at < text.len() { return side(std.text.decode_char(text, at).c) }
+    if i + 1 >= events.len() || events[i + 1] is .Soft | .Hard { .Space } else { .Mark }
+}
+
+/// A `^` that may start a superscript, and how deep in other markup it is.
+@derive(Copy)
+priv struct Opener { at: u64, depth: u64, carets: u64 }
+
+/// Finds superscripts, which may have other markup inside: `^a **b**^`.
+priv fn raise(events: [Ev]) -> Vec<Ev> {
+    let out: Vec<Ev> = []
+    let openers: Vec<Opener> = []
+    let depth: u64 = 0
+    for i in 0..events.len() {
+        match events[i] {
+            .Open(_) | .Link { .. } | .Image { .. } => { depth += 1 }
+            .Close | .EndLink | .EndImage => {
+                depth -= std.num.min(depth, 1)
+                while openers.len() > 0 && openers[openers.len() - 1].depth > depth { openers.truncate(openers.len() - 1) }
+            }
+            _ => {}
+        }
+        let .Text(text) = events[i] else {
+            out.push(events[i].clone())
+            continue
+        }
+        let from: u64 = 0
+        let at: u64 = 0
+        let before = side_before(out, text, 0)
+        while at < text.len() {
+            let c = text.byte(at)
+            // The `^` in `[^name]` and `[[name]]` means something else.
+            let skip: Option<u64> = .None
+            if c == '[' {
+                if text[at..].starts_with("[^") { skip = find_after(text, "]", at + 2) }
+                if text[at..].starts_with("[[") { skip = find_after(text, "]]", at + 2) }
+            }
+            if skip is .Some(end) {
+                at = end + 1
+                continue
+            }
+            if c != '^' {
+                at += 1
+                continue
+            }
+            let carets: u64 = 1
+            while at + carets < text.len() && text.byte(at + carets) == '^' { carets += 1 }
+            let left = if at == 0 { before } else { side_before(out, text, at) }
+            let right = side_after(events, i, text, at + carets)
+            let can_open = right != .Space && (right != .Mark || left != .Letter)
+            let can_close = left != .Space && (left != .Mark || right != .Letter)
+            let start: Option<u64> = .None
+            if can_close {
+                for j in 0..openers.len() { if openers[j].depth == depth && openers[j].carets == carets { start = .Some(j) } }
+            }
+            if start is .Some(j) {
+                if at > from { out.push(.Text(text[from..at].clone())) }
+                out[openers[j].at] = .Raise
+                out.push(.Lower)
+                openers.truncate(j)
+                from = at + carets
+            } else if can_open {
+                if at > from { out.push(.Text(text[from..at].clone())) }
+                openers.push(Opener { at: out.len(), depth, carets })
+                out.push(.Text(text[at..at + carets].clone()))
+                from = at + carets
+            }
+            at += carets
+        }
+        if from < text.len() { out.push(.Text(text[from..].clone())) }
+    }
+    out
+}
+
+priv fn find_after(text: str, needle: str, from: u64) -> Option<u64> {
+    let at = text.find_from(needle, from) catch { std.NotFound { .. } => return .None }
+    .Some(at)
+}
+
+priv fn html_error(at: Position, why: str) -> DeckError { deck_error(at, "invalid HTML: ${why}") }
+
+/// Applies an inline HTML tag. Only `span` and `sup` mean something.
+priv fn read_html(html: str, at: Position, mut open: Vec<(HtmlTag, RawStyle)>) fails { DeckError } {
+    if html.starts_with("</") {
+        let tag: HtmlTag = if html.starts_with("</span") {
+            .Span
+        } else if html.starts_with("</sup") {
+            .Sup
+        } else {
+            fail html_error(at, "unsupported closing tag: ${html}")
+        }
+        let (last, _) = open.pop() catch { std.NotFound { .. } => fail deck_error(at, "HTML tag closed without being opened") }
+        if last != tag { fail deck_error(at, "HTML tag closed for a different opened one") }
+        return
+    }
+    if html.starts_with("<!") || html.starts_with("<?") { fail html_error(at, "no html tags found") }
+    let end = std.num.max(html.len(), 1) - 1
+    let inside = html[1..end].trim()
+    let name_end: u64 = 0
+    while name_end < inside.len() && !is_space(inside.byte(name_end)) && inside.byte(name_end) != '/' { name_end += 1 }
+    let style = RawStyle {}
+    let tag: HtmlTag = match inside[0..name_end] {
+        "span" => .Span,
+        "sup" => .Sup,
+        _ => fail html_error(at, "HTML can only contain span and sup tags"),
+    }
+    for (key, value) in attributes(inside[name_end..]) {
+        match key {
+            "style" => read_css(value, at, mut style)?,
+            "class" => {
+                style.fg = .Some(.ForegroundClass(value.clone()))
+                style.bg = .Some(.BackgroundClass(value.clone()))
+            }
+            _ => fail html_error(at, "unsupported tag attribute: ${key}"),
+        }
+    }
+    if tag == .Sup { style.superscript = true }
+    open.push((tag, style))
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+/// The `name="value"` pairs in a tag.
+priv fn attributes(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let at: u64 = 0
+    while at < text.len() {
+        if is_space(text.byte(at)) || text.byte(at) == '/' {
+            at += 1
+            continue
+        }
+        let start = at
+        while at < text.len() && !is_space(text.byte(at)) && text.byte(at) != '=' { at += 1 }
+        let name = text[start..at].clone()
+        while at < text.len() && is_space(text.byte(at)) { at += 1 }
+        let value = ""
+        if at < text.len() && text.byte(at) == '=' {
+            at += 1
+            while at < text.len() && is_space(text.byte(at)) { at += 1 }
+            if at < text.len() && (text.byte(at) == '"' || text.byte(at) == '\'') {
+                let quote = text.byte(at)
+                let from = at + 1
+                at = from
+                while at < text.len() && text.byte(at) != quote { at += 1 }
+                value = text[from..at].clone()
+                at += 1
+            } else {
+                let from = at
+                while at < text.len() && !is_space(text.byte(at)) { at += 1 }
+                value = text[from..at].clone()
+            }
+        }
+        if name.is_empty() { at += 1 } else { out.push((name, value)) }
+    }
+    out
+}
+
+priv fn read_css(css: str, at: Position, mut style: RawStyle) fails { DeckError } {
+    for rule in css.split(";") {
+        let rule = rule.trim()
+        if rule.is_empty() { continue }
+        let colon = rule.find(":") catch { std.NotFound { .. } => fail deck_error(at, "invalid HTML: attribute has no ':'") }
+        let key = rule[0..colon].trim()
+        let value = rule[colon + 1..].trim()
+        if key != "color" && key != "background-color" { fail deck_error(at, "invalid HTML: invalid css attribute: ${key}") }
+        let hex = value.starts_with("#")
+        let parsed = RawColor.parse(if hex { value[1..].clone() } else { value.clone() })
+        let .Some(color) = parsed else { fail deck_error(at, "invalid HTML: invalid color: ${value}") }
+        if color is .Fixed(.Rgb { .. }) != hex { fail deck_error(at, "invalid HTML: invalid color: ${value}") }
+        if key == "color" { style.fg = .Some(color.clone()) } else { style.bg = .Some(color.clone()) }
+    }
+}
+
+// --- Elements -----------------------------------------------------------------------------------
+
+/// Reads a whole deck, or a file included by one.
+pub fn read_markdown(text: str) -> Vec<Placed> fails { DeckError } {
+    let lines = text.replace("\r\n", "\n").split("\n")
+    let out: Vec<Placed> = []
+    let first: u64 = 1
+    if front_matter_end(lines) is .Some(end) {
+        let front = ""
+        for i in 1..end {
+            front.push(lines[i])
+            front.push("\n")
+        }
+        out.push(Placed { element: .FrontMatter(front), at: Position { line: 1, column: 1 } })
+        first = end + 2
+    }
+    // The end of the last line isn't one more empty line.
+    let last = lines.len()
+    if last > first && lines[last - 1].is_empty() { last -= 1 }
+    let source = prepare(lines[first - 1..last], first)
+    let found = blocks(source)
+    let i: u64 = 0
+    while i < found.len() { i = read_block(found, i, source.footnotes, mut out)? }
+    out
+}
+
+/// Reads one line of text that may only have inline markup, such as a title in the front matter.
+pub fn read_line(text: str) -> Option<Vec<RawText>> {
+    let source = prepare([text.clone()], 1)
+    let found = blocks(source)
+    if found.is_empty() { return .Some([]) }
+    if found.len() > 1 { return .None }
+    let .Para { text: events, .. } = found[0].block else { return .None }
+    let pieces = Pieces { done: [], pending: [] }
+    let rules = InlineRules { keep_lines: false, images_as_text: false }
+    read_inline(events, rules, source.footnotes, found[0].at, mut pieces) catch { DeckError { .. } => return .None }
+    pieces.flush()
+    let line: Vec<RawText> = []
+    for piece in pieces.done {
+        let .Line(part) = piece else { return .None }
+        for p in part { line.push(p.clone()) }
+    }
+    .Some(line)
+}
+
+/// The index of the line that closes the front matter, if the deck starts with one.
+priv fn front_matter_end(lines: [str]) -> Option<u64> {
+    if lines.len() < 2 || lines[0] != "---" { return .None }
+    // Two lines of dashes with nothing in between are two rules.
+    for i in 1..lines.len() { if lines[i] == "---" { return if i == 1 { .None } else { .Some(i) } } }
+    .None
+}
+
+/// Reads the block at `i` and returns where the next one starts.
+priv fn read_block(found: [PlacedBlock], i: u64, footnotes: Vec<str>, mut out: Vec<Placed>) -> u64 fails { DeckError } {
+    let at = found[i].at
+    let as_text = InlineRules { keep_lines: false, images_as_text: false }
+    let element: Element = match found[i].block {
+        .Quote(_) => return read_quote(found, i, footnotes, mut out)?,
+        .Item { .. } => return read_list(found, i, footnotes, mut out)?,
+        .Rule => .Rule,
+        .Html(html) => {
+            let html = html.trim()
+            if !html.starts_with("<!--") || !html.ends_with("-->") || html.len() < 7 {
+                fail deck_error(at, "unsupported element: html block")
+            }
+            .Comment(html[4..html.len() - 3].clone())
+        }
+        .Code { fenced, info, code } => {
+            if !fenced { fail deck_error(at, "only fenced code blocks are supported") }
+            .Code { info: info.clone(), code: code.clone() }
+        }
+        .Heading { level, underlined, text } => {
+            let pieces = Pieces { done: [], pending: [] }
+            read_inline(text, as_text, footnotes, at, mut pieces)?
+            pieces.flush()
+            if underlined { .Title(title_lines(pieces.done, at)?) } else { .Heading { level, text: single_line(pieces.done, at)? } }
+        }
+        .Table { header, align, rows } => {
+            let read = Table { header: [], align: align.clone(), rows: [] }
+            for cell in header { read.header.push(read_cell(cell, footnotes, at)?) }
+            for row in rows {
+                let cells: Vec<Vec<RawText>> = []
+                for cell in row { cells.push(read_cell(cell, footnotes, at)?) }
+                read.rows.push(cells)
+            }
+            .Table(read)
+        }
+        .Footnote { name, text } => {
+            let line: Vec<RawText> = [RawText { text: name.clone(), style: RawStyle { superscript: true } }]
+            let pieces = Pieces { done: [], pending: [] }
+            read_inline(text, InlineRules { keep_lines: false, images_as_text: true }, footnotes, at, mut pieces)?
+            pieces.flush()
+            for piece in pieces.done { if piece is .Line(part) { for p in part { line.push(p.clone()) } } }
+            .Footnote(line)
+        }
+        .Para { text, .. } => {
+            let pieces = Pieces { done: [], pending: [] }
+            read_inline(text, as_text, footnotes, at, mut pieces)?
+            pieces.flush()
+            let lines: Vec<Vec<RawText>> = []
+            for piece in pieces.done {
+                match piece {
+                    .Line(line) => lines.push(line.clone()),
+                    .Break => {}
+                    .Image { path, title } => {
+                        if !lines.is_empty() {
+                            out.push(Placed { element: .Paragraph(std.mem.replace(mut lines, [])), at })
+                        }
+                        out.push(Placed { element: .Image { path: path.clone(), title: title.clone() }, at })
+                    }
+                }
+            }
+            if lines.is_empty() { return i + 1 }
+            .Paragraph(lines)
+        }
+        .AlertTitle { .. } | .EndQuote(_) | .EndItem | .EndList(_) => return i + 1,
+    }
+    out.push(Placed { element, at })
+    i + 1
+}
+
+priv fn read_cell(events: [Ev], footnotes: Vec<str>, at: Position) -> Vec<RawText> fails { DeckError } {
+    let pieces = Pieces { done: [], pending: [] }
+    read_inline(events, InlineRules { keep_lines: false, images_as_text: false }, footnotes, at, mut pieces)?
+    pieces.flush()
+    single_line(pieces.done, at)?
+}
+
+/// Text that has to fit on one line, such as a heading or a table cell.
+priv fn single_line(pieces: [Piece], at: Position) -> Vec<RawText> fails { DeckError } {
+    let line: Vec<RawText> = []
+    for piece in pieces {
+        match piece {
+            .Line(part) => { for p in part { line.push(p.clone()) } }
+            .Image { .. } => fail deck_error(at, "unsupported structure in text: image"),
+            .Break => fail deck_error(at, "unsupported structure in text: line break"),
+        }
+    }
+    line
+}
+
+priv fn title_lines(pieces: [Piece], at: Position) -> Vec<Vec<RawText>> fails { DeckError } {
+    let lines: Vec<Vec<RawText>> = [[]]
+    for piece in pieces {
+        match piece {
+            .Line(part) => { for p in part { lines[lines.len() - 1].push(p.clone()) } }
+            .Break => lines.push([]),
+            .Image { .. } => fail deck_error(at, "unsupported structure in text: image"),
+        }
+    }
+    lines
+}
+
+priv fn block_name(b: Block) -> str {
+    match b {
+        .Quote(_) | .EndQuote(_) | .AlertTitle { .. } => "block quote",
+        .Item { .. } | .EndItem | .EndList(_) => "list",
+        .Heading { .. } => "heading",
+        .Para { .. } => "paragraph",
+        .Rule => "thematic break",
+        .Code { .. } => "code block",
+        .Html(_) => "html block",
+        .Table { .. } => "table",
+        .Footnote { .. } => "footnote definition",
+    }
+}
+
+priv fn read_list(found: [PlacedBlock], start: u64, footnotes: Vec<str>, mut out: Vec<Placed>) -> u64 fails { DeckError } {
+    let items: Vec<ListItem> = []
+    // The marker of the open item at each level of nesting.
+    let open: Vec<Marker> = []
+    let base: u64 = 0
+    let i = start
+    while i < found.len() {
+        let at = found[i].at
+        match found[i].block {
+            .Item { marker, first, offset } => {
+                if first {
+                    if open.is_empty() { base = offset / 2 }
+                    open.push(marker)
+                } else {
+                    open[open.len() - 1] = marker
+                }
+            }
+            .EndItem => {}
+            .EndList(count) => {
+                for _ in 0..count { let _ = open.pop() ?? Marker.Bullet }
+                if open.is_empty() {
+                    i += 1
+                    break
+                }
+            }
+            .Para { text, task } => {
+                let line: Vec<RawText> = if task.is_empty() { [] } else { [RawText.plain(task)] }
+                for piece in read_cell(text, footnotes, at)? { line.push(piece.clone()) }
+                items.push(ListItem { depth: base + open.len() - 1, marker: open[open.len() - 1], text: line })
+            }
+            other => fail deck_error(at, "unsupported structure in list: ${block_name(other)}"),
+        }
+        i += 1
+    }
+    out.push(Placed { element: .List(items), at: found[start].at })
+    i
+}
+
+priv fn read_quote(found: [PlacedBlock], start: u64, footnotes: Vec<str>, mut out: Vec<Placed>) -> u64 fails { DeckError } {
+    let at = found[start].at
+    if found[start].block is .Quote(count) && count > 1 { fail deck_error(at, "unsupported structure in text: block quote") }
+    let i = start + 1
+    let alert: Option<(AlertKind, Option<str>)> = .None
+    if i < found.len() && found[i].block is .AlertTitle { .. } {
+        if found[i].block is .AlertTitle { kind, title } { alert = .Some((kind, title.clone())) }
+        i += 1
+    }
+    let rules = InlineRules { keep_lines: true, images_as_text: true }
+    let pieces = Pieces { done: [], pending: [] }
+    let nested: u64 = 0
+    while i < found.len() {
+        let here = found[i].at
+        match found[i].block {
+            .EndQuote(_) => {
+                i += 1
+                break
+            }
+            .Para { text, task } => {
+                if !task.is_empty() { pieces.pending.push(RawText.plain(task)) }
+                read_inline(text, rules, footnotes, here, mut pieces)?
+                pieces.flush()
+                if nested == 0 && alert.is_none() { pieces.done.push(.Break) }
+            }
+            .Item { marker, first, .. } => {
+                if first { nested += 1 }
+                pieces.pending.push(RawText.plain(match marker {
+                    .Bullet => "* ",
+                    .Period(n) => "${n}. ",
+                    .Paren(n) => "${n}) ",
+                }))
+            }
+            .EndItem => pieces.flush(),
+            .EndList(count) => {
+                pieces.flush()
+                for _ in 0..count { pieces.done.push(.Break) }
+                nested -= std.num.min(nested, count)
+            }
+            other => fail deck_error(here, "unsupported structure in text: ${block_name(other)}"),
+        }
+        i += 1
+    }
+    let lines: Vec<Vec<RawText>> = []
+    for piece in pieces.done {
+        match piece {
+            .Line(line) => lines.push(line.clone()),
+            .Break => lines.push([RawText.plain("")]),
+            .Image { .. } => {}
+        }
+    }
+    if lines.len() > 0 && lines[lines.len() - 1] == [RawText.plain("")] { let _ = lines.pop() ?? [] }
+    let element: Element = if alert is .Some(found_alert) {
+        let (kind, title) = found_alert
+        .Alert { kind, title: title.clone(), lines }
+    } else {
+        .Quote(lines)
+    }
+    out.push(Placed { element, at })
+    i
+}

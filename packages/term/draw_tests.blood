@@ -1,0 +1,21 @@
+namespace bloodpoint.term
+
+test "drawing starts at the top left and separates rows" {
+    let frame = bloodpoint.core.Frame.blank(bloodpoint.core.Size { width: 2, height: 2 })
+    assert draw(frame, .None, Abilities {}, "") == "\u{1b}[0m\u{1b}[2J"
+}
+
+test "addresses can be clicked, and only what changed is drawn" {
+    let address = bloodpoint.core.Style { italics: true, underlined: true }
+    let frame = bloodpoint.core.Frame.blank(bloodpoint.core.Size { width: 24, height: 2 })
+    frame.write(0, 0, "see https://é.com/a ok", bloodpoint.core.Style {})
+    for i in 4..19u64 { frame.cells[i].style = address }
+    let out = draw(frame, .None, Abilities {}, "")
+    assert out.contains("\u{1b}]8;;https://%C3%A9.com/a\u{1b}\\")
+    assert out.split("\u{1b}]8;;\u{1b}\\").len() == 2
+    assert draw(frame, .Some(frame.clone()), Abilities {}, "").is_empty()
+    // The same letters can lead somewhere else after an edit of the rest of the address.
+    let longer = frame.clone()
+    longer.cells[18] = bloodpoint.core.Cell { text: "b", style: address }
+    assert draw(longer, .Some(frame), Abilities {}, "").contains("https://%C3%A9.com/b")
+}

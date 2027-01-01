@@ -1,0 +1,134 @@
+/// Lets one phone control the talk over the local network. It only exists after `--remote`.
+///
+/// It never waits: `Remote.poll` does what can be done now, and is called between frames.
+namespace bloodpoint.app
+
+priv const MOST_CONNECTIONS: u64 = 16
+
+/// A phone that says nothing for this long is hung up on.
+priv const PATIENCE_NS: u64 = 5_000_000_000
+
+pub struct Remote {
+    listener: std.os.Fd
+    gate: bloodpoint.web.Gate
+    connections: Vec<Connection>
+}
+
+priv struct Connection { fd: std.os.Fd, received: std.bytes.Bytes, reply: std.bytes.Bytes, sent: u64 = 0, since: u64 }
+
+/// The address of this computer that phones nearby can most likely reach.
+pub fn pick_address(all: [str]) -> Option<str> {
+    let best: Option<str> = .None
+    let most: u64 = 0
+    for address in all {
+        let score: u64 = if address.starts_with("127.") || address.starts_with("169.254.") { 0 } else if address.starts_with("192.168.") { 4 } else if address.starts_with("10.") { 3 } else if address.starts_with("172.") { 2 } else { 1 }
+        if score > most {
+            most = score
+            best = .Some(address.clone())
+        }
+    }
+    best
+}
+
+/// 128 random bits that can be part of an address.
+priv fn random_secret() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.enc.base64_str(std.sys.Random.bytes(16)?, .UrlNoPad)
+}
+
+pub fn Remote.open(address: Option<str>) -> Remote needs { std.sys.Net } fails { Stop } {
+    let all = std.sys.Net.local_addrs() catch { std.sys.IoError { .. } => [] }
+    let ours = address ?? pick_address(all.map { a => a.text() }) ?? ""
+    if ours.is_empty() { fail Stop { why: "this computer isn't on a network. Choose an address with --remote-address" } }
+    let ip = std.sys.Ipv4Addr.parse(ours) catch { std.Malformed { .. } => fail Stop { why: "${ours} isn't an address such as 192.168.1.5" } }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip, port: 0 }, std.sys.ListenOptions {}) catch {
+        std.sys.IoError { .. } => fail Stop { why: "could not listen on ${ours}. Is it an address of this computer?" }
+    }
+    let port = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        std.sys.Net.local_port(listener)?
+    } catch { std.sys.IoError { .. } => {
+        std.sys.Net.close_quiet(move listener)
+        fail Stop { why: "could not listen on ${ours}" }
+    } }
+    Remote { listener, gate: bloodpoint.web.Gate { host: "${ours}:${port}" }, connections: [] }
+}
+
+/// The address for the code on the screen. It lets one phone in, and earlier codes stop working.
+pub fn Remote.invite(mut r: Remote) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let secret = random_secret()?
+    r.gate.invite(secret)
+    "http://${r.gate.host}/#${secret}"
+}
+
+/// Makes the code on the screen useless, for when it isn't shown anymore.
+pub fn Remote.uninvite(mut r: Remote) { r.gate.secret = .None }
+
+/// Something a phone did.
+@derive(Copy, Eq, Show)
+pub enum Event { Paired, Wish(bloodpoint.web.Wish) }
+
+/// Answers what can be answered now. It stops at the first event, because what the next request
+/// should see depends on that.
+pub fn Remote.poll(mut r: Remote, status: bloodpoint.web.Status) -> Option<Event> needs { std.sys.Net, std.sys.Random } {
+    let now = std.perf.now_ns()
+    for _ in 0..MOST_CONNECTIONS {
+        let fd = std.sys.Net.accept_nonblocking(r.listener) catch { std.sys.IoError { .. } => break }
+        if r.connections.len() >= MOST_CONNECTIONS {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        r.connections.push(Connection { fd, received: std.bytes.Bytes.new(), reply: std.bytes.Bytes.new(), since: now })
+    }
+    let event: Option<Event> = .None
+    let i: u64 = 0
+    while i < r.connections.len() {
+        let done = now > r.connections[i].since + PATIENCE_NS
+        if !done && event.is_none() && r.connections[i].reply.len() == 0 { done = !r.receive(i, status, mut event) }
+        if !done && r.connections[i].reply.len() > 0 { done = !r.connections[i].send() }
+        if !done {
+            i += 1
+            continue
+        }
+        let .Some(Connection { fd, .. }) = r.connections.try_remove(i) else { break }
+        std.sys.Net.close_quiet(move fd)
+    }
+    event
+}
+
+/// Reads and answers. Returns whether the connection is still good.
+priv fn Remote.receive(
+    mut r: Remote,
+    i: u64,
+    status: bloodpoint.web.Status,
+    mut event: Option<Event>,
+) -> bool needs { std.sys.Net, std.sys.Random } {
+    let received = std.bytes.Bytes.new()
+    let count = std.sys.Net.recv_upto(r.connections[i].fd, mut received, 4096) catch { std.sys.IoError { kind, .. } => return kind == .WouldBlock }
+    if count == 0 { return false }
+    r.connections[i].received.push_bytes(received.view_of())
+    let text = std.text.from_utf8_lossy(r.connections[i].received.view_of())
+    if bloodpoint.web.arrived(text) == .Part { return true }
+    let key = random_secret() catch { std.os.Errno { .. } => return false }
+    let answer = r.gate.answer(text, status, key)
+    r.connections[i].reply.push_bytes(std.bytes.of_str(answer.bytes))
+    event = if answer.paired { .Some(.Paired) } else if answer.wish is .Some(wish) { .Some(.Wish(wish)) } else { .None }
+    true
+}
+
+/// Sends what fits. Returns whether there is more to send.
+priv fn Connection.send(mut c: Connection) -> bool needs { std.sys.Net } {
+    c.sent += std.sys.Net.send_from(c.fd, c.reply, c.sent) catch { std.sys.IoError { kind, .. } => return kind == .WouldBlock }
+    if c.sent < c.reply.len() { return true }
+    // The phone may have hung up already, which is as good.
+    std.sys.Net.shutdown_write(c.fd) catch { std.sys.IoError { .. } => return false }
+    false
+}
+
+pub fn Remote.close(move r: Remote) needs { std.sys.Net } {
+    let Remote { listener, connections, .. } = r
+    std.sys.Net.close_quiet(move listener)
+    for c in move connections {
+        let Connection { fd, .. } = c
+        std.sys.Net.close_quiet(move fd)
+    }
+}

@@ -1,0 +1,53 @@
+namespace bloodpoint.pdf
+
+layer Files.None: bloodpoint.core.Files {
+    fn read(path: str) -> Vec<u8> fails { bloodpoint.core.MissingFile } { fail bloodpoint.core.MissingFile { path: path.clone() } }
+}
+
+priv fn written(text: str, move options: Options) -> str fails { bloodpoint.core.DeckError } {
+    let talk = provide { Files.None } { bloodpoint.core.Talk.read("deck.md", text, bloodpoint.core.Setup {})? }
+    std.text.from_utf8_lossy(pdf(talk, [], "A (strange) \\ name", move options).bytes)
+}
+
+test "there is a page for each slide, or for each step if asked" {
+    let deck = "one\n\n<!-- pause -->\n\ntwo\n\n<!-- end_slide -->\n\nthree\n"
+    assert written(deck, Options {})?.contains("/Type /Pages /Count 2 ")
+    assert written(deck, Options { every_step: true })?.contains("/Type /Pages /Count 3 ")
+}
+
+test "notes aren't in it, and addresses can't break it" {
+    let text = written("<!-- speaker_note: secret -->\n\n[x](https://example.com/a(b)c)\n", Options {})?
+    assert !text.contains("secret") && text.contains("/URI (https://example.com/a%28b%29c)")
+    // The title is written as numbers.
+    assert text.contains("/Title <FEFF0041002000280073")
+}
+
+test "letters keep their text, also when they aren't in the font" {
+    let letters = Letters.new(false)
+    let (a, known) = letters.number("a")
+    assert a == 1 && known && letters.number("a").0 == 1
+    let (wide, there) = letters.number("漢")
+    assert wide == 2 && !there
+    // A letter and its accent are one shape.
+    assert letters.number("e\u{301}").1 && letters.glyphs[2] == glyph_of(letters.bytes, "é")
+    assert utf16("a漢🎉") == "00616F22D83CDF89"
+}
+
+test "photos stay as they are" {
+    let red = image.Image { w: 8, h: 8, pixels: Vec.filled<u8>(256, 200) }
+    let jpeg = image.jpeg_encode(red, 80)?
+    let png = image.png_encode(red)?
+    assert jpeg_colors(jpeg) == 3 && jpeg_colors(png) == 0 && jpeg_colors([]) == 0
+    let file = File { objects: [] }
+    assert add_image(mut file, jpeg).is_some()
+    assert std.text.from_utf8_lossy(file.objects[0].view_of()).contains("/DCTDecode")
+    assert add_image(mut file, [1, 2, 3]).is_none()
+}
+
+test "random decks always make a file" (seed: u64, mut random: std.Tape) {
+    let words: [str; 12] = ["# a", "**b**", "漢", "🎉", "`c`", "| a | b |\n|---|---|\n| 1 | 2 |", "> q", "<!-- pause -->", "<!-- end_slide -->", "~~s~~", "<!-- font_size: 3 -->", "* x"]
+    let parts: Vec<str> = []
+    for _ in 0..random.pick(12) { parts.push(words[random.pick(12)].clone()) }
+    let text = written(std.text.join(parts, "\n\n"), Options {})?
+    assert text.starts_with("%PDF-1.7") && text.ends_with("%%EOF\n")
+}

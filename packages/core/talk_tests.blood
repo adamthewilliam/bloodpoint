@@ -1,0 +1,233 @@
+/// Tests of whole decks: what ends up on the screen.
+namespace bloodpoint.core
+
+layer Files.Given(files: view Vec<(str, Vec<u8>)>): Files {
+    fn read(path: str) -> Vec<u8> fails { MissingFile } {
+        for (name, bytes) in files { if name == path { return bytes.clone() } }
+        fail MissingFile { path: path.clone() }
+    }
+}
+
+fn dark() -> Setup { Setup { theme: Tree.parse(builtin_theme("dark") ?? "") catch { BadYaml { .. } => Tree.Empty } } }
+
+fn open_with(text: str, files: [(str, str)]) -> Talk fails { DeckError } {
+    let given: Vec<(str, Vec<u8>)> = []
+    for (name, content) in files { given.push((name.clone(), std.bytes.of_str(content))) }
+    provide { Files.Given(given) } { Talk.read("deck.md", text, dark())? }
+}
+
+fn open(text: str) -> Talk fails { DeckError } { open_with(text, [])? }
+
+fn screen(width: u64, height: u64) -> Screen { Screen.new(Size { width, height }) }
+
+/// The rows with text, without the space around them and the slide number.
+fn seen_rows(t: Talk, at: At, size: Screen) -> Vec<str> fails { TooSmall } {
+    t.draw(at, size, [], [])?.rows().map { r => r.trim() }.filter { r => !r.is_empty() && !r.contains(" / ") }
+}
+
+fn refusal(text: str, files: [(str, str)]) -> str {
+    let _ = open_with(text, files) catch { DeckError { line, why, file, .. } => return "${file}:${line}: ${why}" }
+    "opened"
+}
+
+test "slides end where the deck says" {
+    assert open("a\n\n<!-- end_slide -->\n\nb\n")?.slides.len() == 2
+    assert open("a\n\n---\n\nb\n")?.slides.len() == 1
+    assert open("---\noptions:\n  end_slide_shorthand: true\n---\n\na\n\n---\n\nb\n")?.slides.len() == 2
+    assert open("---\noptions:\n  implicit_slide_ends: true\n---\n\nA\n===\n\nB\n===\n")?.slides.len() == 2
+    assert open("---\ntitle: T\n---\n\na\n")?.slides.len() == 2
+    assert open("")?.slides.len() == 1
+}
+
+test "bad decks say what is wrong and where" {
+    assert refusal("hi\n\n<!-- nope -->\n", []) == ":3: unknown command `nope`"
+    assert refusal("<!-- column: 0 -->\n", []) == ":1: no layout defined"
+    assert refusal("<!-- column_layout: [1] -->\n\nhi\n", []) == ":1: need to enter a layout column explicitly using the `column` command"
+    assert refusal("---\ntheme:\n  name: nope\n---\n", []) == ":1: theme 'nope' does not exist"
+    assert refusal("---\ntitle: [\n---\n", []).contains(":")
+    assert refusal("---\nfoo: 1\n---\n", []) == ":1: unknown field `foo` in the front matter"
+    assert refusal("![](a.png)\n", []) == ":1: could not load image 'a.png': no such file"
+    assert refusal("![](a.png)\n", [("a.png", "not a picture")]).contains("could not load image 'a.png'")
+    assert refusal("```rust +nope\n```\n", []) == ":1: invalid code attribute: +nope"
+}
+
+test "included files are read from where they are, and can't include themselves" {
+    let files = [("in/a.md", "one\n\n<!-- include: b.md -->\n"), ("in/b.md", "two\n"), ("loop.md", "<!-- include: loop.md -->\n")]
+    let rows = seen_rows(open_with("<!-- include: in/a.md -->\n\nthree\n", files)?, At {}, screen(40, 20))?
+    assert rows == ["one", "two", "three"]
+
+    assert refusal("<!-- include: loop.md -->\n", files) == "loop.md:1: cannot include markdown file at loop.md: it is already being included"
+    assert refusal("<!-- include: x.md -->\n", files) == ":1: cannot include markdown file at x.md: no such file"
+}
+
+test "every theme that comes with Bloodpoint can draw a slide" {
+    for name in THEME_NAMES {
+        assert refusal("---\ntheme:\n  name: ${name}\n---\n", []) == "opened"
+        let talk = open("---\ntitle: T\ntheme:\n  name: ${name}\n---\n\nA\n===\n\n* b `c`\n\n> [!tip]\n> d\n\n```rust\nfn main() {}\n```\n")?
+        assert seen_rows(talk, At {}, screen(80, 24))?.contains("T")
+        assert seen_rows(talk, At { slide: 1 }, screen(80, 24))?.len() >= 6
+    }
+}
+
+test "a deck can change its theme, and themes can build on others" {
+    let red = Option.Some(Color.Rgb { r: 255, g: 0, b: 0 })
+    let changed = open("---\ntheme:\n  override:\n    default:\n      colors:\n        background: ff0000\n---\nhi\n")?
+    assert changed.draw(At {}, screen(20, 5), [], [])?.background == red
+    let mine = [("mine.yaml", "extends: light\ndefault:\n  colors:\n    background: ff0000\n")]
+    let talk = open_with("---\ntheme:\n  path: mine.yaml\n---\nhi\n", mine)?
+    assert talk.theme.base.bg == red
+    let light = open("---\ntheme:\n  name: light\n---\nhi\n")?
+    assert talk.theme.base.fg == light.theme.base.fg
+    assert refusal("---\ntheme:\n  path: bad.yaml\n---\n", [("bad.yaml", "default:\n  colors: [\n")]).starts_with("bad.yaml:")
+}
+
+test "a pause only adds to the slide" {
+    let talk = open("a\n\n<!-- pause -->\n\nb\n\n<!-- incremental_lists: true -->\n\n* c\n* d\n")?
+    assert talk.slides[0].steps() == 4
+    let last: Vec<str> = []
+    let at = At {}
+    for _ in 1..talk.slides[0].steps() {
+        let now = seen_rows(talk, at, screen(40, 20))?
+        assert now.len() >= last.len() && now[0..last.len()] == last[0..]
+        last = now
+        at = talk.next(at) ?? at
+    }
+    assert seen_rows(talk, at, screen(40, 20))? == ["a", "b", "•  c", "•  d"]
+}
+
+test "code blocks light up their lines one after the other" {
+    let talk = open("```rust {1|2}\na\nb\n```\n\n```rust {1|2|all}\nc\nd\n```\n\n<!-- pause -->\n\nend\n")?
+    assert talk.slides[0].steps() == 5
+    let lit: Vec<str> = []
+    for step in 0..4u64 {
+        let frame = talk.draw(At { step }, screen(40, 20), [], [])?
+        let now = ""
+        for cell in frame.cells { if cell.style.code && !cell.text.trim().is_empty() { now.push(cell.text) } }
+        lit.push(now)
+    }
+    assert lit == ["ac", "bc", "bd", "bcd"]
+}
+
+test "the code on a slide is exactly the source" (seed: u64, mut random: std.Tape) {
+    let words = ["fn", " ", "  ", "\"", "'", "//", "/*", "*/", "#", "{", "}", "x", "1.5", "é", "你", "=>", "\\", "<a>", "`", "|", "--"]
+    let languages = ["rust", "python", "bash", "json", "ts", "tsx", "sql", "yaml", "diff", "c", "java", "nope"]
+    let source: Vec<str> = []
+    for _ in 0..1 + random.pick(5) {
+        let line = "."
+        for _ in 0..random.pick(12) { line.push(words[random.pick(words.len())]) }
+        source.push(line)
+    }
+    let talk = open("```${languages[random.pick(languages.len())]}\n${std.text.join(source, "\n")}\n```\n")?
+    let rows = talk.draw(At {}, screen(120, 20), [], [])?.rows()
+    for line in source { assert (rows.any { r => r.trim() == line.trim() }) }
+}
+
+test "wrapping never loses, repeats or widens text" (seed: u64, mut random: std.Tape) {
+    let words = ["a", "bb", "ccc", "dddddddddddd", "你好", "你好世界你好世界", "é", "👍"]
+    let pieces: Vec<Text> = []
+    for i in 0..1 + random.pick(8) {
+        let text = words[random.pick(words.len())].clone()
+        if random.pick(3) > 0 { text.push(" ") }
+        pieces.push(Text { text, style: Style { bold: i % 2 == 0 } })
+    }
+    let room = 2 + random.pick(20)
+    let line = Line.new(pieces)
+    let got = ""
+    for row in line.wrap(room) {
+        let width: u64 = 0
+        for piece in row {
+            got.push(piece.text)
+            width += piece.width()
+        }
+        // One character in its own style may hang over the edge.
+        assert width <= room + 2 && (width <= room || row.len() > 1)
+    }
+    let want = ""
+    for piece in line.pieces { want.push(piece.text) }
+    assert got.replace(" ", "") == want.replace(" ", "")
+}
+
+test "columns never overlap" (seed: u64, mut random: std.Tape) {
+    let (left, right) = (1 + random.pick(5), 1 + random.pick(5))
+    let long = random.pick(90)
+    let talk = open("<!-- column_layout: [${left}, ${right}] -->\n\n<!-- column: 0 -->\n\n${repeated("a ", long)}a\n\n<!-- column: 1 -->\n\n${repeated("b ", long)}b\n")?
+    let frame = talk.draw(At {}, screen(60 + random.pick(80), 40), [], []) catch { TooSmall { .. } => return }
+    for row in frame.rows() {
+        let first_b = row.find("b") catch { std.NotFound { .. } => continue }
+        assert !row[first_b..].contains("a")
+    }
+}
+
+/// Decks made of random parts, valid or not.
+fn random_deck(mut random: std.Tape) -> str {
+    let parts = [
+        "Title\n===\n\n", "# Heading\n\n", "some *text* that is `long` enough to **wrap** at small sizes\n\n", "* a\n  1. b\n* c\n\n",
+        "> quote\n> more\n\n", "| a | b |\n| - | :-: |\n| c | d |\n\n", "```rust {1|2}\nfn main() {}\n// x\n```\n\n", "---\n\n",
+        "<!-- pause -->\n\n", "<!-- end_slide -->\n\n", "<!-- column_layout: [1, 2] -->\n\n<!-- column: 0 -->\n\n", "<!-- column: 1 -->\n\n",
+        "<!-- reset_layout -->\n\n", "<!-- jump_to_middle -->\n\n", "<!-- incremental_lists: true -->\n\n", "<!-- font_size: 3 -->\n\n",
+        "<!-- alignment: center -->\n\n", "<!-- alignment: right -->\n\n", "你好世界 👍🏽 e\u{301}\n\n", "> [!note]\n> b\n\n", "<!-- no_footer -->\n\n",
+        "\u{1b}[2J\u{7}\u{9b}31m\n\n", "&#27;[31m\n\n", "<!-- new_lines: 30 -->\n\n", "<!-- skip_slide -->\n\n",
+    ]
+    let deck = ["", "---\ntitle: T\nauthor: A\n---\n\n", "---\ntheme:\n  name: catppuccin-latte\n---\n\n"][random.pick(3)].clone()
+    for _ in 0..random.pick(14) { deck.push(parts[random.pick(parts.len())]) }
+    deck
+}
+
+test "any deck draws the same way twice, inside the screen, without control codes" (seed: u64, mut random: std.Tape) {
+    let talk = open(random_deck(mut random)) catch { DeckError { line, .. } => {
+        assert line >= 1
+        return
+    } }
+    let size = screen(1 + random.pick(100), 1 + random.pick(40))
+    let at = At { slide: random.pick(talk.slides.len()) }
+    at.step = random.pick(talk.slides[at.slide].steps())
+    let frame = talk.draw(at, size, [], []) catch { TooSmall { .. } => return }
+    assert frame == talk.draw(at, size, [], [])?
+    assert frame.cells.len() == size.size.width * size.size.height
+    for cell in frame.cells {
+        for i in 0..cell.text.len() { assert cell.text.byte(i) >= 32 && cell.text.byte(i) != 127 }
+        assert !cell.text.contains("\u{9b}")
+    }
+}
+
+test "text below the screen is counted" {
+    let talk = open("a\n\nb\n\nc\n\nd\n\ne\n")?
+    assert talk.draw(At {}, screen(20, 30), [], [])?.overflow == 0
+    assert talk.draw(At {}, screen(20, 5), [], [])?.overflow > 0
+}
+
+test "going forward and then back returns to the same place" (seed: u64, mut random: std.Tape) {
+    let talk = open(random_deck(mut random)) catch { DeckError { .. } => open("a\n\n<!-- pause -->\n\nb\n")? }
+    let visited: Vec<At> = [At {}]
+    for _ in 0..random.pick(20) {
+        let .Some(next) = talk.next(visited[visited.len() - 1]) else { break }
+        visited.push(next)
+    }
+    let back: Vec<At> = []
+    let at = Option.Some(visited[visited.len() - 1])
+    while at is .Some(place) {
+        back.push(place)
+        at = talk.previous(place)
+    }
+    visited.reverse()
+    assert back == visited
+}
+
+test "emoji made of several characters take two cells" {
+    let talk = open("a👍🏽b 👨‍👩‍👧c e\u{301}d\n")?
+    let row = seen_rows(talk, At {}, screen(40, 6))?[0].clone()
+    assert row == "a👍🏽b 👨‍👩‍👧c e\u{301}d"
+    let texts = talk.draw(At {}, screen(40, 6), [], [])?.cells.map { c => c.text.clone() }.filter { t => t != " " }
+    assert texts[0..5] == ["a", "👍🏽", "", "b", "👨‍👩‍👧"][0..]
+}
+
+test "addresses can be found on a slide, also across rows" {
+    let talk = open("see [this](https://example.com/a-long-address) and [mail](mailto:a@b.c) and [bad](javascript:x)\n")?
+    let links = talk.draw(At {}, screen(34, 20), [], [])?.links()
+    let urls = links.map { l => l.url.clone() }
+    assert urls.contains("https://example.com/a-long-address") && urls.contains("mailto:a@b.c")
+    for l in links { assert !l.url.starts_with("javascript") }
+    let length: u64 = 0
+    for l in links { if l.url.starts_with("https") { length += l.width } }
+    assert length == "https://example.com/a-long-address".len()
+}

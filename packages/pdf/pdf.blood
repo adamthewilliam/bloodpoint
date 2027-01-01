@@ -1,0 +1,331 @@
+/// Turns a talk into a PDF with real text, links, and a page for each slide.
+namespace bloodpoint.pdf
+
+/// How wide a page is, in points. The height follows from the grid.
+priv const PAGE_WIDTH: f64 = 960.0
+
+pub struct Options {
+    /// A page for every step of a slide, instead of only the last.
+    every_step: bool = false
+    /// Fonts of this computer, for letters that the built-in one doesn't have.
+    fonts: Vec<Vec<u8>> = []
+}
+
+pub struct Result {
+    bytes: Vec<u8>
+    overflows: Vec<bloodpoint.core.Overflow>
+    /// Letters that no font has, with the slide they are on.
+    missing: Vec<(u64, str)>
+}
+
+priv struct Writer {
+    file: File
+    regular: Letters
+    bold: Letters
+    fonts: Vec<Vec<u8>>
+    /// The object of each image, once it is used.
+    images: Vec<Option<u64>>
+    emoji: Vec<(str, u64)>
+    missing: Vec<(u64, str)>
+    slide: u64
+    /// The size of a cell.
+    w: f64
+    h: f64
+    page_height: f64
+    /// What the current page uses.
+    used: Vec<u64>
+    opacities: Vec<u64>
+}
+
+pub fn pdf(talk: bloodpoint.core.Talk, runs: [bloodpoint.core.RunState], name: str, move options: Options) -> Result {
+    let drawn = talk.draw_fitting(runs, bloodpoint.core.WIDE)
+    let cell = PAGE_WIDTH / drawn.size.width.to_f64()
+    let height = cell * 2.0 * drawn.size.height.to_f64()
+    let Options { every_step, fonts: others } = options
+    let fonts: Vec<Vec<u8>> = [bloodpoint.font.icons()]
+    fonts.append_move(others)
+    let w = Writer {
+        file: File { objects: [] }, regular: Letters.new(false), bold: Letters.new(true), fonts: move fonts,
+        images: Vec.filled<Option<u64>>(talk.images.len(), .None), emoji: [], missing: [], slide: 0,
+        w: cell, h: cell * 2.0, page_height: height, used: [], opacities: [],
+    }
+    let root = w.file.reserve()
+    let tree = w.file.reserve()
+    let (regular, bold) = (w.file.reserve(), w.file.reserve())
+    let pages: Vec<u64> = []
+    let firsts: Vec<u64> = []
+    for slide in 0..drawn.slides.len() {
+        w.slide = slide
+        let frames: view Vec<bloodpoint.core.Frame> = drawn.slides[slide]
+        firsts.push(pages.len())
+        for step in (if every_step { 0u64 } else { frames.len() - 1 })..frames.len() {
+            w.used.clear()
+            w.opacities.clear()
+            let content = w.draw(frames[step], talk)
+            let stream = w.file.stream("", std.bytes.of_str(content))
+            let links = ""
+            for link in frames[step].links() { links.push("${w.link(link)} 0 R ") }
+            let pictures = ""
+            for id in w.used { pictures.push("/I${id} ${id} 0 R ") }
+            let states = ""
+            for o in w.opacities { states.push("/O${o} << /ca ${bloodpoint.font.number(o.to_f64() / 100.0)} >> ") }
+            pages.push(w.file.add("<< /Type /Page /Parent ${tree} 0 R /MediaBox [0 0 ${bloodpoint.font.number(PAGE_WIDTH)} ${bloodpoint.font.number(height)}] /Contents ${stream} 0 R /Annots [${links}] /Resources << /Font << /R ${regular} 0 R /B ${bold} 0 R >> /XObject << ${pictures}>> /ExtGState << ${states}>> >> >>"))
+        }
+    }
+    w.font(regular, false)
+    w.font(bold, true)
+    let list = ""
+    for page in pages { list.push("${page} 0 R ") }
+    w.file.put(tree, "<< /Type /Pages /Count ${pages.len()} /Kids [${list}] >>")
+    let outline = w.outline(talk, pages, firsts)
+    w.file.put(root, "<< /Type /Catalog /Pages ${tree} 0 R /Outlines ${outline} 0 R /ViewerPreferences << /DisplayDocTitle true >> >>")
+    let info = w.file.add("<< /Title ${title(name)} /Producer (Bloodpoint) >>")
+    Result { bytes: w.file.bytes(root, info), overflows: drawn.overflows.clone(), missing: w.missing.clone() }
+}
+
+priv fn Writer.font(mut w: Writer, number: u64, bold: bool) {
+    // Every page names both, so an unused one is a font that every reader has.
+    let written = if bold { w.bold.write(mut w.file) } else { w.regular.write(mut w.file) }
+    if written is .Some(id) {
+        let body = std.text.from_utf8_lossy(w.file.objects[id - 1].view_of())
+        w.file.put(number, body)
+    } else { w.file.put(number, "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>") }
+}
+
+/// The list of slides that readers show next to the pages.
+priv fn Writer.outline(mut w: Writer, talk: bloodpoint.core.Talk, pages: [u64], firsts: [u64]) -> u64 {
+    let parent = w.file.reserve()
+    let items: Vec<u64> = []
+    for _ in firsts { items.push(w.file.reserve()) }
+    for i in 0..items.len() {
+        let text = talk.slides[i].title_text()
+        let name = if text.is_empty() { "Slide ${i + 1}" } else { text }
+        let before = if i > 0 { "/Prev ${items[i - 1]} 0 R " } else { "" }
+        let after = if i + 1 < items.len() { "/Next ${items[i + 1]} 0 R " } else { "" }
+        w.file.put(items[i], "<< /Title ${title(name)} /Parent ${parent} 0 R ${before}${after}/Dest [${pages[firsts[i]]} 0 R /Fit] >>")
+    }
+    w.file.put(parent, "<< /Type /Outlines /First ${items[0]} 0 R /Last ${items[items.len() - 1]} 0 R /Count ${items.len()} >>")
+    parent
+}
+
+priv fn Writer.link(mut w: Writer, link: bloodpoint.core.Link) -> u64 {
+    let x = link.column.to_f64() * w.w
+    let y = w.page_height - (link.row + 1).to_f64() * w.h
+    // These have a meaning in PDFs.
+    let url = bloodpoint.core.encoded(link.url).replace("\\", "%5C").replace("(", "%28").replace(")", "%29")
+    w.file.add("<< /Type /Annot /Subtype /Link /Border [0 0 0] /Rect [${numbers([x, y, x + link.width.to_f64() * w.w, y + w.h])}] /A << /S /URI /URI (${url}) >> >>")
+}
+
+priv fn numbers(all: [f64]) -> str {
+    let out = ""
+    for i in 0..all.len() {
+        if i > 0 { out.push(" ") }
+        out.push(bloodpoint.font.number(all[i]))
+    }
+    out
+}
+
+priv fn paint(color: bloodpoint.core.Color) -> str {
+    let (r, g, b) = color.rgb()
+    // Two decimals are too few for colors.
+    "${share(r)} ${share(g)} ${share(b)} rg\n"
+}
+
+priv fn share(byte: u8) -> str {
+    let thousandths = (byte.to_u64() * 10000 + 127) / 255
+    if thousandths >= 10000 { return "1" }
+    let digits = "${thousandths}"
+    "0.${std.text.repeat("0", 4 - digits.len())}${digits}"
+}
+
+priv const TEXT: bloodpoint.core.Color = bloodpoint.core.Color.Rgb { r: 221, g: 221, b: 221 }
+priv const PAPER: bloodpoint.core.Color = bloodpoint.core.Color.Rgb { r: 17, g: 17, b: 17 }
+
+/// Everything on one page: the background, images, the colors behind text, and the text.
+priv fn Writer.draw(mut w: Writer, frame: bloodpoint.core.Frame, talk: bloodpoint.core.Talk) -> str {
+    let out = "${paint(frame.background ?? PAPER)}0 0 ${numbers([PAGE_WIDTH, w.page_height])} re f\n"
+    for shown in frame.images { w.image(shown, talk, mut out) }
+    let width = frame.size.width
+    for row in 0..frame.size.height {
+        let column: u64 = 0
+        while column < width {
+            let behind = frame.background_at(row * width + column)
+            let start = column
+            while column < width && frame.background_at(row * width + column) == behind { column += 1 }
+            if behind == frame.background { continue }
+            if behind is .Some(color) {
+                out.push("${paint(color)}${numbers([start.to_f64() * w.w, w.top(row + 1), (column - start).to_f64() * w.w, w.h])} re f\n")
+            }
+        }
+    }
+    for row in 0..frame.size.height { w.row(frame, row, mut out) }
+    out
+}
+
+/// The height of the top of a row, counted from the bottom like PDFs do.
+priv fn Writer.top(w: Writer, row: u64) -> f64 { w.page_height - row.to_f64() * w.h }
+
+priv fn Writer.row(mut w: Writer, frame: bloodpoint.core.Frame, row: u64, mut out: str) {
+    let width = frame.size.width
+    let column: u64 = 0
+    while column < width {
+        let cell: view bloodpoint.core.Cell = frame.cells[row * width + column]
+        let style = cell.style
+        if cell.text.is_empty() || cell.text == " " && !style.underlined && !style.strikethrough {
+            column += 1
+            continue
+        }
+        let start = column
+        let large = std.num.max(style.size, 1).to_f64()
+        let size = large * w.w / bloodpoint.font.WIDTH * if style.superscript { 0.8 } else { 1.0 }
+        // Letters stand a fifth above the bottom of their cells.
+        let y = w.top(row) - large * w.h * if style.superscript { 0.62 } else { 0.8 }
+        let color = style.fg ?? TEXT
+        let letters = ""
+        // What a normal run can't hold: shapes and letters from other fonts.
+        let extra = ""
+        let odd = false
+        while column < width {
+            let next: view bloodpoint.core.Cell = frame.cells[row * width + column]
+            if column > start && (next.text.is_empty() || !same_look(next.style, style)) { break }
+            let after = column + 1
+            while after < width && frame.cells[row * width + after].text.is_empty() { after += 1 }
+            let plain = after == column + 1
+            // Wide letters go on their own, because their width can differ from what the font says.
+            if column > start && !plain { break }
+            let x = column.to_f64() * w.w
+            if block(next.text) is .Some((left, down, across, tall)) {
+                if column > start { break }
+                odd = true
+                extra.push("${numbers([x + left * w.w * large, w.top(row) - (down + tall) * w.h * large, across * w.w * large, tall * w.h * large])} re f\n")
+            }
+            let (number, known) = if style.bold { w.bold.number(next.text) } else { w.regular.number(next.text) }
+            if !known && !odd {
+                if column > start { break }
+                odd = true
+                w.borrow(next.text, x, y, size, (after - column).to_f64() * w.w, mut extra)
+            }
+            letters.push(hex(number))
+            column = after
+            if odd || !plain { break }
+        }
+        let x = start.to_f64() * w.w
+        let lean = if style.italics { numbers([bloodpoint.font.SLANT]) } else { "0" }
+        // What is drawn as a shape is still there as text, but invisible.
+        let mode = if odd { "3 Tr " } else { "" }
+        let reset = if odd { " 0 Tr" } else { "" }
+        out.push(paint(color))
+        out.push(extra)
+        out.push("BT /${if style.bold { "B" } else { "R" }} ${numbers([size])} Tf ${mode}1 0 ${lean} 1 ${numbers([x, y])} Tm <${letters}> Tj${reset} ET\n")
+        let wide = (column - start).to_f64() * w.w
+        if style.underlined { out.push("${numbers([x, y - size * 0.12, wide, size * 0.06])} re f\n") }
+        if style.strikethrough { out.push("${numbers([x, y + size * 0.26, wide, size * 0.06])} re f\n") }
+    }
+}
+
+priv fn same_look(a: bloodpoint.core.Style, b: bloodpoint.core.Style) -> bool {
+    a.fg == b.fg && a.bold == b.bold && a.italics == b.italics && a.underlined == b.underlined && a.strikethrough == b.strikethrough && a.size == b.size
+        && a.superscript == b.superscript
+}
+
+/// Blocks fill a part of their cell exactly, so that they join: left, top, width and height of it.
+priv fn block(text: str) -> Option<(f64, f64, f64, f64)> {
+    let code: u64 = std.text.decode_char(text, 0).c.to_u64()
+    if code == 0x2580 { return .Some((0.0, 0.0, 1.0, 0.5)) }
+    // One to eight eighths from the bottom, and then from the left.
+    if code >= 0x2581 && code <= 0x2588 {
+        let part = (code - 0x2580).to_f64() / 8.0
+        return .Some((0.0, 1.0 - part, 1.0, part))
+    }
+    if code >= 0x2589 && code <= 0x258f { return .Some((0.0, 0.0, (0x2590 - code).to_f64() / 8.0, 1.0)) }
+    if code == 0x2590 { return .Some((0.5, 0.0, 0.5, 1.0)) }
+    if code == 0x2594 { return .Some((0.0, 0.0, 1.0, 0.125)) }
+    if code == 0x2595 { return .Some((0.875, 0.0, 0.125, 1.0)) }
+    .None
+}
+
+priv fn Writer.borrow(mut w: Writer, letter: str, x: f64, y: f64, size: f64, width: f64, mut out: str) {
+    for (known, id) in w.emoji {
+        if known == letter {
+            w.place(id, x, y, size, width, mut out)
+            return
+        }
+    }
+    match borrow(w.fonts, letter, x, y, size, width) {
+        .Shape(shape) => out.push("${shape}f\n"),
+        .Picture(png) => {
+            let .Some(id) = add_image(mut w.file, png) else { return }
+            w.emoji.push((letter.clone(), id))
+            w.place(id, x, y, size, width, mut out)
+        }
+        .Nothing => {
+            let slide = w.slide
+            if !(w.missing.any { m => m.0 == slide && m.1 == letter }) { w.missing.push((slide, letter.clone())) }
+            // An empty box says that something should be here.
+            out.push("${numbers([x + width * 0.15, y, width * 0.7, size * 0.7])} re ${numbers([x + width * 0.25, y + width * 0.1, width * 0.5, size * 0.7 - width * 0.2])} re f*\n")
+        }
+    }
+}
+
+priv fn Writer.place(mut w: Writer, id: u64, x: f64, y: f64, size: f64, width: f64, mut out: str) {
+    if !w.used.contains(id) { w.used.push(id) }
+    let side = std.num.min(width, size)
+    out.push("q ${numbers([side])} 0 0 ${numbers([side, x + (width - side) / 2.0, y - size * 0.15])} cm /I${id} Do Q\n")
+}
+
+priv fn Writer.image(mut w: Writer, shown: bloodpoint.core.Shown, talk: bloodpoint.core.Talk, mut out: str) {
+    if w.images[shown.image].is_none() { w.images[shown.image] = add_image(mut w.file, talk.images[shown.image].bytes) }
+    let .Some(id) = w.images[shown.image] else { return }
+    if !w.used.contains(id) { w.used.push(id) }
+    let (x, y) = (shown.at.column.to_f64() * w.w, w.top(shown.at.row + shown.at.rows))
+    let (wide, high) = (shown.at.columns.to_f64() * w.w, shown.at.rows.to_f64() * w.h)
+    let state = ""
+    if shown.opacity < 100 {
+        let opacity = shown.opacity
+        if !w.opacities.contains(opacity) { w.opacities.push(opacity) }
+        state = "/O${opacity} gs "
+    }
+    let (left, bottom, across, tall) = if shown.cover {
+        // Fills the room, and what sticks out is cut off.
+        let info = talk.images[shown.image].info
+        let (iw, ih) = (std.num.max(info.width, 1).to_f64(), std.num.max(info.height, 1).to_f64())
+        let scale = std.num.max(wide / iw, high / ih)
+        (x + (wide - iw * scale) / 2.0, y + (high - ih * scale) / 2.0, iw * scale, ih * scale)
+    } else { (x, y, wide, high) }
+    out.push("q ${state}${numbers([x, y, wide, high])} re W n ${numbers([across])} 0 0 ${numbers([tall, left, bottom])} cm /I${id} Do Q\n")
+}
+
+/// How many colors a pixel of a JPEG has, or 0 if it isn't one.
+fn jpeg_colors(bytes: [u8]) -> u64 {
+    if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 { return 0 }
+    let at: u64 = 2
+    while at + 9 < bytes.len() && bytes[at] == 0xff {
+        let kind = bytes[at + 1].to_u64()
+        // The frame header, which is one of these except for the three that are tables.
+        if kind >= 0xc0 && kind <= 0xcf && kind != 0xc4 && kind != 0xc8 && kind != 0xcc { return bytes[at + 9].to_u64() }
+        at += 2 + bytes[at + 2].to_u64() * 256 + bytes[at + 3].to_u64()
+    }
+    0
+}
+
+/// PDFs can hold a JPEG as it is. Everything else becomes plain pixels.
+priv fn add_image(mut f: File, bytes: [u8]) -> Option<u64> {
+    let picture = image.decode(bytes, image.Caps.default()) catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
+    let count = picture.pixels.len() / 4
+    let size = "/Type /XObject /Subtype /Image /Width ${picture.w} /Height ${picture.h} /BitsPerComponent 8"
+    let components = jpeg_colors(bytes)
+    if components == 1 || components == 3 {
+        return .Some(f.stream("${size} /ColorSpace /${if components == 1 { "DeviceGray" } else { "DeviceRGB" }} /Filter /DCTDecode", bytes))
+    }
+    let colors: Vec<u8> = Vec.with_capacity<u8>(count * 3)
+    let alphas: Vec<u8> = Vec.with_capacity<u8>(count)
+    let solid = true
+    for i in 0..count {
+        for c in 0..3u64 { colors.push(picture.pixels[i * 4 + c]) }
+        let alpha = picture.pixels[i * 4 + 3]
+        alphas.push(alpha)
+        if alpha != 255 { solid = false }
+    }
+    let mask = if solid { "" } else { "/SMask ${f.stream("${size} /ColorSpace /DeviceGray", alphas)} 0 R" }
+    .Some(f.stream("${size} /ColorSpace /DeviceRGB ${mask}", colors))
+}

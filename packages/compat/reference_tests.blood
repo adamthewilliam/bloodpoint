@@ -1,0 +1,9 @@
+namespace bloodpoint.compat
+
+test "saved screens keep text, styles and wide characters" {
+    let json = r#"{"background":"010203","styles":[{"fg":"Red","bg":null,"size":1,"attributes":["bold"]}],"lines":[[{"style":0,"text":"ab"}],[{"style":0,"cells":["你",""]}]],"images":[]}"#
+    let frame = std.json.decode<SavedFrame>(json)?.to_frame()?
+    assert frame.rows() == ["ab", "你"]
+    assert frame.background == .Some(.Rgb { r: 1, g: 2, b: 3 })
+    assert frame.cells[0].style == bloodpoint.core.Style { fg: .Some(.Red), bold: true }
+}

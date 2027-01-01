@@ -1,0 +1,499 @@
+/// Runs the real program in a pseudo-terminal and looks at the screen, as a person would.
+///
+/// These need `build/bloodpoint`, which `./check` builds first.
+namespace bloodpoint.app
+
+priv struct Window { pty: pty.Pty, screen: vt.Terminal }
+
+priv fn Window.open(program: str, args: [str], size: bloodpoint.core.Size) -> Window needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let options = pty.SpawnOptions {
+        size: pty.WinSize { rows: size.height.to_u16(), cols: size.width.to_u16(), xpixel: (size.width * 10).to_u16(), ypixel: (size.height * 20).to_u16() },
+        env: .Overlay {
+            set: [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("XDG_CONFIG_HOME", "/var/empty")],
+            unset: ["TMUX", "TERM_PROGRAM", "NO_COLOR", "XDG_RUNTIME_DIR"],
+        },
+    }
+    let window = Window { pty: pty.Pty.spawn(program, args, options)?, screen: vt.Terminal.new(size.height, size.width) }
+    window
+}
+
+/// Reads what the program has drawn, and answers what it asks the terminal.
+priv fn Window.read(mut w: Window, ms: u64) needs { pty.PtySys, std.os.Libc } {
+    let bytes = std.bytes.Bytes.new()
+    let _ = w.pty.read_within(mut bytes, std.time.millis(ms.to_i64())) catch {
+        // Nothing to read yet, or the program has ended.
+        std.sys.IoError { .. } => return,
+    }
+    w.screen.feed(bytes.view_of())
+    let events: Vec<vt.Event> = []
+    w.screen.drain_events(mut events)
+    for event in events { if event is .Reply(answer) { let _ = try { w.pty.write_all(answer.view_of())? } } }
+}
+
+priv fn Window.rows(w: Window) -> Vec<str> { bloodpoint.runner.screen_frame(w.screen).rows() }
+
+/// Waits until some text is on the screen. Returns false after 5 seconds.
+priv fn Window.shows(mut w: Window, text: str) -> bool needs { pty.PtySys, std.os.Libc, std.test.Asserts } {
+    let end = std.perf.now_ns() + 5_000_000_000
+    while std.perf.now_ns() < end {
+        for row in w.rows() { if row.contains(text) { return true } }
+        w.read(20)
+    }
+    std.test.fail_msg("`${text}` isn't on the screen:\n${std.text.join(w.rows(), "\n")}")
+    false
+}
+
+priv fn Window.lacks(mut w: Window, text: str) -> bool needs { pty.PtySys, std.os.Libc, std.test.Asserts } {
+    let end = std.perf.now_ns() + 5_000_000_000
+    while std.perf.now_ns() < end {
+        let found = false
+        for row in w.rows() { if row.contains(text) { found = true } }
+        if !found { return true }
+        w.read(20)
+    }
+    std.test.fail_msg("`${text}` is still on the screen:\n${std.text.join(w.rows(), "\n")}")
+    false
+}
+
+priv fn Window.press(mut w: Window, keys: str) needs { pty.PtySys, std.os.Libc, std.test.Asserts } {
+    w.pty.write_all(std.bytes.of_str(keys)) catch { std.sys.IoError { .. } => std.test.fail_msg("could not type") }
+}
+
+/// Waits for the program to end by itself. Returns whether it did, without an error.
+priv fn Window.ended(mut w: Window) -> bool needs { pty.PtySys, std.os.Libc } {
+    let end = std.perf.now_ns() + 5_000_000_000
+    while std.perf.now_ns() < end {
+        if w.pty.is_eof() { return true }
+        w.read(20)
+    }
+    false
+}
+
+priv fn Window.close(move w: Window) needs { pty.PtySys, std.os.Libc } {
+    let Window { pty: child, .. } = w
+    let _ = child.kill_and_close()
+}
+
+priv const DECK: str = "One\n===\n\nfirst\n\n<!-- pause -->\n\nsecond\n\n<!-- end_slide -->\n\nTwo\n===\n\nmiddle\n\n<!-- end_slide -->\n\nThree\n===\n\nlast\n"
+
+priv fn small() -> bloodpoint.core.Size { bloodpoint.core.Size { width: 60, height: 20 } }
+
+/// Writes a file for a test and returns its path.
+priv fn file(name: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("build/screens")?
+    let path = "build/screens/${name}"
+    std.sys.write_text(path, text)?
+    path
+}
+
+priv fn open(name: str, text: str, flags: [str]) -> Window needs { pty.PtySys, std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let args = flags.to_vec()
+    args.push(file("${name}.md", text)?)
+    Window.open("build/bloodpoint", args, small())?
+}
+
+@tag("program")
+test "keys move through the slides" {
+    provide { std.os.Libc, pty.PtySys, std.sys.Host } {
+        let w = open("keys", DECK, [])?
+        assert w.shows("first") && w.shows("1 / 3") && !w.rows().any { r => r.contains("second") }
+        w.press("l")
+        assert w.shows("second") && w.shows("first")
+        w.press(" ")
+        assert w.shows("middle") && w.shows("2 / 3")
+        w.press("h")
+        assert w.shows("second")
+        w.press("p")
+        assert w.lacks("second") && w.shows("first")
+        w.press("n")
+        assert w.shows("middle")
+        w.press("G")
+        assert w.shows("last")
+        w.press("gg")
+        assert w.shows("first")
+        w.press("2G")
+        assert w.shows("middle")
+        w.press("1Gs")
+        assert w.shows("second")
+        w.press("\u{1b}[C")
+        assert w.shows("middle")
+        w.press("\u{1b}[D")
+        assert w.shows("second")
+        w.close()
+    }
+}
+
+@tag("program")
+test "boxes open and close" {
+    provide { std.os.Libc, pty.PtySys, std.sys.Host } {
+        let w = open("boxes", DECK, [])?
+        assert w.shows("first")
+        w.press("\u{10}")
+        assert w.shows("1: One") && w.shows("3: Three")
+        w.press("\u{1b}")
+        assert w.lacks("3: Three")
+        w.press("?")
+        assert w.shows("Key bindings")
+        w.press("?")
+        assert w.lacks("Key bindings") && w.shows("first")
+        w.close()
+    }
+}
+
+@tag("program")
+test "leaving restores the terminal" {
+    provide { std.os.Libc, pty.PtySys, std.sys.Host } {
+        for key in ["q", "\u{3}"] {
+            let w = Window.open("/bin/sh", ["-c", "echo before; build/bloodpoint ${file("leave.md", DECK)?}; echo after"], small())?
+            assert w.shows("first")
+            assert w.screen.is_alt_screen()
+            w.press(key)
+            assert w.shows("after") && w.shows("before")
+            assert !w.screen.is_alt_screen() && w.screen.cursor().visible
+            assert w.ended()
+            w.close()
+        }
+    }
+}
+
+@tag("program")
+test "a killed program leaves the terminal usable" {
+    provide { std.os.Libc, pty.PtySys, std.sys.Host } {
+        let deck = file("killed.md", DECK)?
+        let w = Window.open("/bin/sh", ["-c", "echo before; build/bloodpoint ${deck} & sleep 1; kill -TERM $$!; wait; echo after; stty -a | grep -o '.echo ' ; sleep 9"], small())?
+        assert w.shows("after") && !w.screen.is_alt_screen()
+        assert w.shows(" echo")
+        w.close()
+    }
+}
+
+@tag("program")
+test "the slide follows the size of the window" {
+    provide { std.os.Libc, pty.PtySys, std.sys.Host } {
+        let w = open("resize", DECK, [])?
+        assert w.shows("first")
+        w.screen.resize(12, 30)
+        let _ = try { w.pty.resize(pty.WinSize { rows: 12, cols: 30 })? }
+        let end = std.perf.now_ns() + 5_000_000_000
+        while !w.rows()[10].contains("1 / 3") && std.perf.now_ns() < end { w.read(20) }
+        assert w.rows()[10].contains("1 / 3")
+        w.press("l")
+        assert w.shows("second")
+        w.close()
+    }
+}
+
+@tag("program")
+test "text in a deck can't control the terminal" {
+    provide { std.os.Libc, pty.PtySys, std.sys.Host } {
+        let w = open("control", "hello \u{1b}[31mred \u{1b}]0;title\u{7}\u{9b}2J &#27;[2J done\n", [])?
+        assert w.shows("done") && w.shows("hello")
+        let shown = bloodpoint.runner.screen_frame(w.screen)
+        for cell in shown.cells { assert cell.style.fg != .Some(.DarkRed) }
+        assert w.screen.title() != "title"
+        w.close()
+    }
+}
+
+@tag("program")
+test "saving the deck updates the screen, and a mistake keeps the old slides" {
+    provide { std.os.Libc, pty.PtySys, std.sys.Host } {
+        let w = open("reload", DECK, [])?
+        w.press("n")
+        assert w.shows("middle")
+        let _ = try { file("reload.md", DECK.replace("middle", "changed"))? }
+        assert w.shows("changed") && w.shows("2 / 3")
+        let _ = try { file("reload.md", "${DECK}\n<!-- oops -->\n")? }
+        assert w.shows("line 24") && w.shows("unknown command")
+        let _ = try { file("reload.md", DECK.replace("middle", "fixed"))? }
+        assert w.shows("fixed") && w.lacks("unknown command")
+        w.close()
+    }
+}
+
+priv const CODE: str = "```bash +exec\necho out-$$((40 + 2)); touch ran\n```\n"
+
+@tag("program")
+test "code runs only when it is allowed and asked for" {
+    provide { std.os.Libc, pty.PtySys, std.sys.Host } {
+        let _ = try { std.sys.Fs.remove("build/screens/ran")? }
+        let w = open("code", CODE, [])?
+        assert w.shows("echo out")
+        w.press("\u{5}")
+        assert w.shows("disabled")
+        w.close()
+        assert !std.sys.Fs.exists("build/screens/ran")?
+
+        let allowed = open("code", CODE, ["-x"])?
+        assert allowed.shows("not started")
+        assert !(std.sys.Fs.exists("build/screens/ran") catch { std.sys.IoError { .. } => true })
+        allowed.press("\u{5}")
+        assert allowed.shows("out-42") && allowed.shows("finished")
+        allowed.close()
+        assert std.sys.Fs.exists("build/screens/ran")?
+    }
+}
+
+/// A picture that is all red.
+priv fn red_png(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let pixels: Vec<u8> = []
+    for _ in 0..40 * 40u64 { pixels.push_bytes([255u8, 0, 0, 255]) }
+    std.sys.Fs.make_dir_all("build/screens")?
+    std.sys.Fs.write("build/screens/${name}", image.png_encode(image.Image { w: 40, h: 40, pixels })?)?
+    "![](${name})\n\nafter\n\n<!-- pause -->\n\nend\n"
+}
+
+@tag("program")
+test "pictures reach the terminal in its own way" {
+    provide { std.os.Libc, pty.PtySys, std.sys.Host } {
+        let deck = red_png("red.png")?
+        // The emulator speaks Kitty's protocol, so this is what the program finds by asking.
+        let kitty = open("kitty", deck, [])?
+        assert kitty.shows("after")
+        let end = std.perf.now_ns() + 5_000_000_000
+        while kitty.screen.kitty_placements_sorted(true).is_empty() && std.perf.now_ns() < end { kitty.read(20) }
+        let placed = kitty.screen.kitty_placements_sorted(true)
+        assert placed.len() == 1 && placed[0].cols == 4 && placed[0].rows == 2
+        kitty.press("l")
+        assert kitty.shows("end") && kitty.screen.kitty_placements_sorted(true).len() == 1
+        kitty.close()
+
+        let blocks = open("blocks", deck, ["--image-protocol", "ascii-blocks"])?
+        assert blocks.shows("▀▀▀▀")
+        assert blocks.screen.kitty_placements_sorted(true).is_empty()
+        blocks.close()
+    }
+}
+
+@tag("program")
+test "the program can be suspended and continued" {
+    provide { std.os.Libc, pty.PtySys, std.sys.Host } {
+        let deck = file("suspend.md", DECK)?
+        let w = Window.open("/bin/bash", ["--norc", "--noprofile", "-i"], small())?
+        w.press("PS1='ready> '; build/bloodpoint ${deck}\n")
+        assert w.shows("first") && w.screen.is_alt_screen()
+        w.press("\u{1a}")
+        assert w.shows("ready> ") && !w.screen.is_alt_screen()
+        w.press("fg\n")
+        assert w.shows("first") && w.screen.is_alt_screen()
+        w.press("l")
+        assert w.shows("second")
+        w.close()
+    }
+}
+
+@tag("program")
+test "speaker notes follow the talk, and the audience never sees them" {
+    provide { std.os.Libc, pty.PtySys, std.sys.Host } {
+        let deck = "One\n===\n\n<!-- speaker_note: secret one -->\n\n<!-- end_slide -->\n\nTwo\n===\n\n<!-- speaker_note: secret two -->\n"
+        let path = file("notes.md", deck)?
+        let talk = Window.open("build/bloodpoint", ["-P", path.clone()], small())?
+        let notes = Window.open("build/bloodpoint", ["-l", path.clone()], small()) catch { e => {
+            talk.close()
+            fail e
+        } }
+        assert talk.shows("One") && notes.shows("secret one")
+        talk.press("l")
+        assert talk.shows("Two") && notes.shows("secret two")
+        notes.press("h")
+        assert notes.shows("secret one") && talk.shows("One")
+        for row in talk.rows() { assert !row.contains("secret") }
+        // Opened again, it is right where the talk is.
+        talk.press("l")
+        assert talk.shows("Two")
+        notes.close()
+        let again = Window.open("build/bloodpoint", ["-l", path.clone()], small()) catch { e => {
+            talk.close()
+            fail e
+        } }
+        assert again.shows("secret two")
+        talk.press("q")
+        assert talk.ended() && again.ended()
+        talk.close()
+        again.close()
+    }
+}
+
+@tag("program")
+test "a transition ends on the next slide, and a key ends it early" {
+    provide { std.os.Libc, pty.PtySys, std.sys.Host } {
+        let config = file("fade.yaml", "transition:\n  duration_millis: 3000\n  animation:\n    style: slide_horizontal\n")?
+        let w = open("fade", DECK, ["-c", config])?
+        assert w.shows("first")
+        let start = std.perf.now_ns()
+        w.press("n")
+        // Halfway, part of both slides is there.
+        w.read(300)
+        w.press("?")
+        assert w.shows("Key bindings") && w.shows("2 / 3")
+        assert std.perf.now_ns() - start < 3_000_000_000
+        w.close()
+    }
+}
+
+@tag("program")
+test "a slide changed from another window is animated too" {
+    provide { std.os.Libc, pty.PtySys, std.sys.Host } {
+        let config = file("led.yaml", "transition:\n  duration_millis: 3000\n  animation:\n    style: slide_horizontal\n")?
+        let path = file("led.md", "one one one one one one one\n\n<!-- end_slide -->\n\ntwo two two two two two two\n")?
+        let talk = Window.open("build/bloodpoint", ["-P", "-c", config, path.clone()], small())?
+        let mine = Window.open("build/bloodpoint", ["--presenter", path.clone()], small()) catch { e => {
+            talk.close()
+            fail e
+        } }
+        assert talk.shows("one") && mine.shows("slide 1 / 2")
+        for (key, old, new) in [("l", "one", "two"), ("h", "two", "one")] {
+            mine.press(key)
+            // On the way, both slides are there. Without an animation they never are.
+            let both = false
+            let end = std.perf.now_ns() + 5_000_000_000
+            while !both && std.perf.now_ns() < end {
+                talk.read(20)
+                let all = std.text.join(talk.rows(), "\n")
+                both = all.contains(old) && all.contains(new)
+            }
+            assert both
+            assert talk.lacks(old) && talk.shows(new)
+        }
+        talk.close()
+        mine.close()
+    }
+}
+
+@tag("program")
+test "images stay sharp while slides change" {
+    provide { std.os.Libc, pty.PtySys, std.sys.Host } {
+        for style in ["slide_horizontal", "collapse_horizontal", "blood_curtain"] {
+            let config = file("sharp.yaml", "transition:\n  duration_millis: 2000\n  animation:\n    style: ${style}\n")?
+            let _ = file("sharp.svg", "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='120'><rect width='120' height='120' fill='red'/></svg>")?
+            let deck = "![](sharp.svg)\n\n<!-- end_slide -->\n\nafter\n"
+            let w = open("sharp", deck, ["-c", config, "--image-protocol", "kitty-remote"])?
+            let end = std.perf.now_ns() + 5_000_000_000
+            while w.screen.kitty_placements_sorted(true).len() != 1 && std.perf.now_ns() < end { w.read(20) }
+            assert w.screen.kitty_placements_sorted(true).len() == 1
+            w.press("l")
+            // On the way, pieces of the image are left, and it is never turned into blocks.
+            let pieces: u64 = 0
+            while !std.text.join(w.rows(), "\n").contains("after") || w.screen.kitty_placements_sorted(true).len() > 0 {
+                if std.perf.now_ns() > end { break }
+                w.read(10)
+                assert !std.text.join(w.rows(), "").contains("▀▀▀")
+                pieces = std.num.max(pieces, w.screen.kitty_placements_sorted(true).len())
+            }
+            assert pieces > 0 && w.shows("after")
+            // Nothing of it stays behind.
+            assert w.screen.kitty_placements_sorted(true).is_empty()
+            w.close()
+        }
+    }
+}
+
+@tag("program")
+test "a program with its own terminal draws on the slide" {
+    provide { std.os.Libc, pty.PtySys, std.sys.Host } {
+        let w = open("pty", "```bash +exec +pty:30:4\ntput cup 2 5; echo placed; tty | grep -c dev; sleep 30\n```\n", ["-x"])?
+        assert w.shows("tput")
+        w.press("\u{5}")
+        assert w.shows("     placed") && w.shows("running")
+        w.press("\u{18}")
+        assert w.shows("finished with error")
+        w.close()
+    }
+}
+
+@tag("program")
+test "code can take over the terminal and give it back" {
+    provide { std.os.Libc, pty.PtySys, std.sys.Host } {
+        let w = open("handover", "```bash +acquire_terminal\nread -p 'name? ' name; echo hello $$name; sleep 0.3\n```\n", ["-x"])?
+        assert w.shows("read -p")
+        w.press("\u{5}")
+        assert w.lacks("read -p") && w.shows("name? ") && !w.screen.is_alt_screen()
+        w.press("Ada\n")
+        assert w.shows("hello Ada") && w.shows("[finished]") && w.screen.is_alt_screen()
+        w.close()
+    }
+}
+
+@tag("program")
+test "checked code that fails is reported" {
+    provide { std.os.Libc, pty.PtySys, std.sys.Host } {
+        let deck = "```bash +validate\necho oh no; exit 1\n```\n"
+        let w = open("validate", deck, ["--validate-snippets"])?
+        assert w.shows("This code fails:") && w.shows("validate.md, line 1")
+        w.close()
+        let fine = open("validate2", deck.replace("+validate", "+validate +expect:failure"), ["--validate-snippets"])?
+        assert fine.shows("echo oh no")
+        fine.read(500)
+        assert fine.lacks("This code")
+        fine.close()
+    }
+}
+
+@tag("program")
+test "the presenter window shows more, keeps the time, and runs code only in the talk" {
+    provide { std.os.Libc, pty.PtySys, std.sys.Host } {
+        let deck = "One\n===\n\n<!-- speaker_note: secret one -->\n\n<!-- end_slide -->\n\nTwo\n===\n\n```bash +exec\necho $$((20 + 22))\n```\n"
+        let path = file("presenter.md", deck)?
+        let talk = Window.open("build/bloodpoint", ["-P", "-x", path.clone()], small())?
+        let mine = Window.open("build/bloodpoint", ["--presenter", path.clone()], bloodpoint.core.Size { width: 120, height: 40 }) catch { e => {
+            talk.close()
+            fail e
+        } }
+        assert talk.shows("One") && mine.shows("secret one")
+        assert mine.shows("slide 1 / 2") && mine.shows("next") && mine.shows("Two") && mine.shows("00:00")
+        // The time starts with the first move.
+        mine.press("l")
+        assert talk.shows("Two") && mine.shows("slide 2 / 2") && mine.shows("This is the end.")
+        assert mine.shows("00:01") && mine.shows("00:02")
+        mine.press("\u{05}")
+        assert talk.shows("42")
+        mine.close()
+        let again = Window.open("build/bloodpoint", ["--presenter", path.clone()], bloodpoint.core.Size { width: 120, height: 40 }) catch { e => {
+            talk.close()
+            fail e
+        } }
+        assert again.shows("slide 2 / 2") && again.shows("00:0")
+        again.press("t")
+        assert again.shows("(stopped)")
+        again.press("?")
+        assert again.shows("Scroll the notes")
+        for row in talk.rows() { assert !row.contains("secret") && !row.contains("00:0") }
+        again.press("q")
+        assert again.ended() && talk.ended()
+        talk.close()
+        again.close()
+    }
+}
+
+@tag("program")
+test "a slide that is too long can be scrolled" {
+    provide { std.os.Libc, pty.PtySys, std.sys.Host } {
+        let rows: Vec<str> = []
+        for i in 1..60u64 { rows.push("* row ${i}.") }
+        let w = open("long", std.text.join(rows, "\n"), [])?
+        assert w.shows("row 1.") && w.lacks("row 59.")
+        w.press("JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ")
+        assert w.shows("row 59.") && w.lacks("row 1.")
+        // It stopped at the end, so going back works at once.
+        w.press("K")
+        assert w.lacks("row 59.")
+        w.close()
+    }
+}
+
+@tag("program")
+test "exports only run code when they may" {
+    provide { std.os.Libc, pty.PtySys, std.sys.Host } {
+        let path = file("export.md", "```bash +exec_replace\ntouch ran-export\necho output of the code\n```\n")?
+        for (option, runs) in [("-p", false), ("-X", true)] {
+            for (kind, out) in [("-E", "build/screens/export.html"), ("-e", "build/screens/export.pdf")] {
+                if std.sys.Fs.exists("build/screens/ran-export")? { std.sys.Fs.remove("build/screens/ran-export")? }
+                let w = Window.open("build/bloodpoint", [option.clone(), kind.clone(), path.clone(), "-o", out.clone()], small())?
+                assert w.ended()
+                w.close()
+                assert std.sys.Fs.exists(out)? && std.sys.Fs.exists("build/screens/ran-export")? == runs
+                std.sys.Fs.remove(out)?
+            }
+        }
+    }
+}

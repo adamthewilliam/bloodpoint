@@ -1,0 +1,9 @@
+Package {
+    name: "bloodpoint.runner"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "bloodpoint.core" }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "vt", source: .Blood }
+    ]
+}

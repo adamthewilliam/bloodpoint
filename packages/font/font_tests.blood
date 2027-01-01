@@ -1,0 +1,15 @@
+namespace bloodpoint.font
+
+test "letters become shapes, and unknown ones are reported" {
+    let pen = Pen.new()
+    let a = pen.outline("A─é", 10.0, 20.0, Look { size: 10.0 })
+    assert a.path.starts_with("M") && a.path.ends_with("Z") && a.missing.is_empty()
+    assert pen.outline("A漢", 0.0, 0.0, Look { size: 10.0 }).missing == "漢"
+    assert pen.outline("A", 0.0, 0.0, Look { size: 10.0, bold: true }).path != pen.outline("A", 0.0, 0.0, Look { size: 10.0 }).path
+    assert pen.outline(" ", 0.0, 0.0, Look { size: 10.0 }).path.is_empty()
+}
+
+test "numbers are short" {
+    assert number(1.0) == "1" && number(0.0 - 1.005) == "-1" || number(0.0 - 1.005) == "-1.01"
+    assert number(2.5) == "2.50" && number(0.0 - 0.001) == "0" && number(3.07) == "3.07"
+}

@@ -1,0 +1,121 @@
+/// The presenter's settings file.
+namespace bloodpoint.app
+
+pub struct Settings {
+    theme: Option<str> = .None
+    /// Used instead of `theme` to match the terminal.
+    dark_theme: Option<str> = .None
+    light_theme: Option<str> = .None
+    options: bloodpoint.core.Options = bloodpoint.core.Options {}
+    keys: bloodpoint.core.Keys = bloodpoint.core.Keys {}
+    executors: bloodpoint.core.Tree = bloodpoint.core.Tree.Empty
+    protocol: str = "auto"
+    validate_overflows: str = "never"
+    max_columns: u64 = 65535
+    max_rows: u64 = 65535
+    columns_align: str = "center"
+    rows_align: str = "center"
+    transition: Option<bloodpoint.core.Transition> = .None
+    /// PDFs get a page for every pause.
+    export_steps: bool = false
+    /// Turns every transition off, whatever else asks for one.
+    reduced_motion: bool = false
+    publish_notes: bool = false
+    show_progress: bool = false
+}
+
+pub struct BadSettings { why: str }
+
+priv fn known(t: bloodpoint.core.Tree, names: [str], what: str) fails { BadSettings } {
+    for key in t.keys() {
+        let found = false
+        for name in names { if name == key { found = true } }
+        if !found { fail BadSettings { why: "unknown setting `${key}` in ${what}" } }
+    }
+}
+
+priv fn flag(t: bloodpoint.core.Tree, name: str, now: bool) -> bool fails { BadSettings } {
+    if t.get(name).is_empty() { return now }
+    let .Some(on) = t.get(name).boolean() else { fail BadSettings { why: "`${name}` must be true or false" } }
+    on
+}
+
+priv fn number(t: bloodpoint.core.Tree, name: str, now: u64) -> u64 fails { BadSettings } {
+    if t.get(name).is_empty() { return now }
+    let .Some(n) = t.get(name).number() else { fail BadSettings { why: "`${name}` must be a number" } }
+    n
+}
+
+priv fn choice(t: bloodpoint.core.Tree, name: str, now: str, allowed: [str]) -> str fails { BadSettings } {
+    if t.get(name).is_empty() { return now.clone() }
+    let value = t.get(name).text() ?? ""
+    for one in allowed { if one == value { return value } }
+    fail BadSettings { why: "`${name}` must be one of: ${std.text.join(allowed.to_vec(), ", ")}" }
+}
+
+pub fn Settings.parse(text: str) -> Settings fails { BadSettings } {
+    let t = bloodpoint.core.Tree.parse(text) catch {
+        bloodpoint.core.BadYaml { line, why } => fail BadSettings { why: "line ${line}: ${why}" }
+    }
+    known(t, ["defaults", "typst", "mermaid", "d2", "options", "bindings", "snippet", "speaker_notes", "export", "transition", "reduced_motion"], "the settings")?
+    let s = Settings {}
+    s.read_defaults(t.get("defaults"))?
+    s.read_options(t.get("options"))?
+    s.read_keys(t.get("bindings"))?
+    let snippet = t.get("snippet")
+    known(snippet, ["exec", "exec_replace", "render", "validate"], "`snippet`")?
+    s.options.enable_snippet_execution = flag(snippet.get("exec"), "enable", false)?
+    s.options.enable_snippet_execution_replace = flag(snippet.get("exec_replace"), "enable", false)?
+    s.options.validate_snippets = flag(snippet, "validate", false)?
+    s.executors = snippet.get("exec").get("custom")
+    s.export_steps = choice(t.get("export"), "pauses", "ignore", ["ignore", "new_slide"])? == "new_slide"
+    s.publish_notes = flag(t.get("speaker_notes"), "always_publish", false)?
+    let transition = t.get("transition")
+    if !transition.is_empty() {
+        let style = choice(transition.get("animation"), "style", "", ["slide_horizontal", "fade", "collapse_horizontal", "blood_curtain"])?
+        let usual = bloodpoint.core.Transition.usual(bloodpoint.core.Animation.named(style) ?? .SlideHorizontal)
+        s.transition = .Some(bloodpoint.core.Transition {
+            animation: usual.animation,
+            duration_ms: number(transition, "duration_millis", usual.duration_ms)?,
+            frames: std.num.max(number(transition, "frames", usual.frames)?, 1),
+        })
+    }
+    // Some people get sick from things that move.
+    s.reduced_motion = flag(t, "reduced_motion", false)?
+    if s.reduced_motion { s.transition = .None }
+    s
+}
+
+priv fn Settings.read_defaults(mut s: Settings, t: bloodpoint.core.Tree) fails { BadSettings } {
+    known(t, [
+        "theme", "terminal_font_size", "image_protocol", "validate_overflows", "max_columns", "max_columns_alignment", "max_rows",
+        "max_rows_alignment", "incremental_lists", "incremental_tables", "terminal_progress",
+    ], "`defaults`")?
+    s.theme = t.get("theme").text()
+    s.dark_theme = t.get("theme").get("dark").text()
+    s.light_theme = t.get("theme").get("light").text()
+    s.protocol = choice(t, "image_protocol", "auto", ["auto", "iterm2", "iterm2-multipart", "kitty-local", "kitty-remote", "sixel", "ascii-blocks"])?
+    s.validate_overflows = choice(t, "validate_overflows", "never", ["never", "always", "when_presenting", "when_developing"])?
+    s.max_columns = number(t, "max_columns", s.max_columns)?
+    s.max_rows = number(t, "max_rows", s.max_rows)?
+    s.columns_align = choice(t, "max_columns_alignment", "center", ["left", "center", "right"])?
+    s.rows_align = choice(t, "max_rows_alignment", "center", ["top", "center", "bottom"])?
+    s.options.pause_before_incremental_lists = flag(t.get("incremental_lists"), "pause_before", true)?
+    s.options.pause_after_incremental_lists = flag(t.get("incremental_lists"), "pause_after", true)?
+    s.options.pause_before_incremental_tables = flag(t.get("incremental_tables"), "pause_before", true)?
+    s.options.pause_after_incremental_tables = flag(t.get("incremental_tables"), "pause_after", true)?
+    s.show_progress = flag(t.get("terminal_progress"), "enable", false)?
+}
+
+/// The same options as in a deck, for every deck.
+priv fn Settings.read_options(mut s: Settings, t: bloodpoint.core.Tree) fails { BadSettings } {
+    s.options.read(t) catch { bloodpoint.core.DeckError { why, .. } => fail BadSettings { why } }
+}
+
+priv fn Settings.read_keys(mut s: Settings, t: bloodpoint.core.Tree) fails { BadSettings } {
+    for name in t.keys() {
+        let .List(items) = t.get(name) else { fail BadSettings { why: "`${name}` must be a list of keys" } }
+        if !s.keys.set(name, items.map { i => i.text() ?? "" }) { fail BadSettings { why: "unknown setting `${name}` in `bindings`" } }
+    }
+    let _ = bloodpoint.core.Bindings.new(s.keys) catch { bloodpoint.core.BadKeys { why } => fail BadSettings { why } }
+}

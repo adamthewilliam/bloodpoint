@@ -1,0 +1,104 @@
+namespace bloodpoint.core
+
+/// Terminal size in character cells.
+@derive(Copy, Eq, Show)
+pub struct Size { width: u64, height: u64 }
+
+/// One character cell. A wide character is followed by cells with empty text.
+@derive(Eq, Show)
+pub struct Cell { text: str, style: Style }
+
+/// Where an image goes, in cells.
+@derive(Copy, Eq, Show)
+pub struct Placement { row: u64, column: u64, rows: u64, columns: u64, z_index: i64 }
+
+@derive(Copy, Eq, Show)
+pub struct TerminalSize { run: u64, columns: u64, rows: u64 }
+
+/// An image on a frame.
+@derive(Copy, Eq, Show)
+pub struct Shown {
+    /// An index into the talk's images.
+    image: u64
+    at: Placement
+    /// Whether the image fills its area, cutting off what doesn't fit.
+    cover: bool = false
+    opacity: u64 = 100
+}
+
+/// A fully laid out slide. Every output draws from this and nothing else.
+@derive(Eq, Show)
+pub struct Frame {
+    size: Size
+    /// Shown behind every cell that has no background of its own.
+    background: Option<Color>
+    cells: Vec<Cell>
+    images: Vec<Shown>
+    /// How many rows of the slide are below the screen.
+    overflow: u64 = 0
+    /// How large the terminals of runs are at this size.
+    terminals: Vec<TerminalSize> = []
+}
+
+pub fn Frame.blank(size: Size) -> Frame {
+    let cell = Cell { text: " ", style: Style {} }
+    Frame { size, background: .None, cells: Vec.filled(size.width * size.height, move cell), images: [] }
+}
+
+/// The frame's rows as plain text, without styles.
+pub fn Frame.rows(f: Frame) -> Vec<str> {
+    let rows: Vec<str> = []
+    for y in 0..f.size.height {
+        let row = ""
+        for x in 0..f.size.width {
+            row.push(f.cells[y * f.size.width + x].text)
+        }
+        rows.push(move row)
+    }
+    rows
+}
+
+/// The color behind a cell.
+pub fn Frame.background_at(f: Frame, at: u64) -> Option<Color> {
+    if f.cells[at].style.bg is .Some(own) { .Some(own) } else { f.background }
+}
+
+/// True when two cells look the same on screen, given each frame's background.
+///
+/// A blank cell shows no foreground, so its text color doesn't matter.
+pub fn Frame.looks_like(a: Frame, b: Frame, at: u64) -> bool {
+    let x: view Cell = a.cells[at]
+    let y: view Cell = b.cells[at]
+    if x.text != y.text || a.background_at(at) != b.background_at(at) { return false }
+    if x.style.underlined != y.style.underlined || x.style.strikethrough != y.style.strikethrough { return false }
+    // Our code colors come from a different highlighter. See compat/differences.md.
+    if x.style.code { return x.style.size == y.style.size }
+    let blank = x.text == " "
+    blank && !x.style.underlined && !x.style.strikethrough
+        || x.style.fg == y.style.fg && x.style.bold == y.style.bold && x.style.italics == y.style.italics
+        && x.style.superscript == y.style.superscript && x.style.size == y.style.size
+}
+
+/// The frame on a larger screen. `across` is `left`, `center` or `right`, and `down` is `top`, `center` or `bottom`.
+pub fn Frame.inside(f: Frame, size: Size, across: str, down: str) -> Frame {
+    if f.size == size { return f.clone() }
+    let out = Frame.blank(size)
+    out.background = f.background
+    out.overflow = f.overflow
+    out.terminals = f.terminals.clone()
+    let (wide, high) = (size.width - std.num.min(f.size.width, size.width), size.height - std.num.min(f.size.height, size.height))
+    let left = match across { "left" => 0, "right" => wide, _ => wide / 2 }
+    let top = match down { "top" => 0, "bottom" => high, _ => high / 2 }
+    for row in 0..std.num.min(f.size.height, size.height) {
+        for column in 0..std.num.min(f.size.width, size.width) {
+            out.cells[(top + row) * size.width + left + column] = f.cells[row * f.size.width + column].clone()
+        }
+    }
+    for shown in f.images {
+        let moved = shown
+        moved.at.row += top
+        moved.at.column += left
+        out.images.push(moved)
+    }
+    out
+}

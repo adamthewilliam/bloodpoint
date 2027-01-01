@@ -1,0 +1,133 @@
+namespace bloodpoint.core
+
+@derive(Copy, Eq, Show)
+pub enum Color {
+    Black
+    DarkGrey
+    Red
+    DarkRed
+    Green
+    DarkGreen
+    Yellow
+    DarkYellow
+    Blue
+    DarkBlue
+    Magenta
+    DarkMagenta
+    Cyan
+    DarkCyan
+    White
+    Grey
+    Rgb { r: u8, g: u8, b: u8 }
+}
+
+/// The index of a named color in the terminal's palette.
+pub fn Color.palette_index(c: Color) -> Option<u8> {
+    match c {
+        .Black => .Some(0),
+        .DarkRed => .Some(1),
+        .DarkGreen => .Some(2),
+        .DarkYellow => .Some(3),
+        .DarkBlue => .Some(4),
+        .DarkMagenta => .Some(5),
+        .DarkCyan => .Some(6),
+        .Grey => .Some(7),
+        .DarkGrey => .Some(8),
+        .Red => .Some(9),
+        .Green => .Some(10),
+        .Yellow => .Some(11),
+        .Blue => .Some(12),
+        .Magenta => .Some(13),
+        .Cyan => .Some(14),
+        .White => .Some(15),
+        .Rgb { .. } => .None,
+    }
+}
+
+/// The color a palette index names, for the 16 basic colors.
+pub fn Color.from_palette_index(index: u8) -> Option<Color> {
+    match index {
+        0 => .Some(.Black),
+        1 => .Some(.DarkRed),
+        2 => .Some(.DarkGreen),
+        3 => .Some(.DarkYellow),
+        4 => .Some(.DarkBlue),
+        5 => .Some(.DarkMagenta),
+        6 => .Some(.DarkCyan),
+        7 => .Some(.Grey),
+        8 => .Some(.DarkGrey),
+        9 => .Some(.Red),
+        10 => .Some(.Green),
+        11 => .Some(.Yellow),
+        12 => .Some(.Blue),
+        13 => .Some(.Magenta),
+        14 => .Some(.Cyan),
+        15 => .Some(.White),
+        _ => .None,
+    }
+}
+
+/// One of the 256 colors every terminal has.
+pub fn Color.from_8bit(index: u64) -> Option<Color> {
+    if index < 16 { return Color.from_palette_index(index.to_u8()) }
+    if index > 255 { return .None }
+    if index >= 232 {
+        let grey = (8 + (index - 232) * 10).to_u8()
+        return .Some(.Rgb { r: grey, g: grey, b: grey })
+    }
+    let levels: [u8; 6] = [0, 95, 135, 175, 215, 255]
+    let n = index - 16
+    .Some(.Rgb { r: levels[n / 36], g: levels[n / 6 % 6], b: levels[n % 6] })
+}
+
+@derive(Copy, Eq, Show)
+pub struct Style {
+    fg: Option<Color> = .None
+    bg: Option<Color> = .None
+    bold: bool = false
+    italics: bool = false
+    /// Marks inline code, so that the theme can color it. It changes nothing on screen by itself.
+    code: bool = false
+    strikethrough: bool = false
+    underlined: bool = false
+    superscript: bool = false
+    /// How many cells wide and tall each character is.
+    size: u8 = 1
+}
+
+/// Adds another style on top. Its colors win where it has any.
+pub fn Style.merge(mut s: Style, top: Style) {
+    if top.fg.is_some() { s.fg = top.fg }
+    if top.bg.is_some() { s.bg = top.bg }
+    s.bold = s.bold || top.bold
+    s.italics = s.italics || top.italics
+    s.code = s.code || top.code
+    s.strikethrough = s.strikethrough || top.strikethrough
+    s.underlined = s.underlined || top.underlined
+    s.superscript = s.superscript || top.superscript
+    s.size = std.num.max(s.size, top.size)
+}
+
+/// Red, green and blue. Terminals choose the 16 named colors themselves, so for those this is only
+/// what most of them do.
+pub fn Color.rgb(color: Color) -> (u8, u8, u8) {
+    match color {
+        .Rgb { r: x, g: y, b: z } => (x, y, z),
+        .Black => (0u8, 0u8, 0u8),
+        .DarkRed => (205u8, 49u8, 49u8),
+        .DarkGreen => (13u8, 188u8, 121u8),
+        .DarkYellow => (229u8, 229u8, 16u8),
+        .DarkBlue => (36u8, 114u8, 200u8),
+        .DarkMagenta => (188u8, 63u8, 188u8),
+        .DarkCyan => (17u8, 168u8, 205u8),
+        .Grey => (229u8, 229u8, 229u8),
+        .DarkGrey => (102u8, 102u8, 102u8),
+        .Red => (241u8, 76u8, 76u8),
+        .Green => (35u8, 209u8, 139u8),
+        .Yellow => (245u8, 245u8, 67u8),
+        .Blue => (59u8, 142u8, 234u8),
+        .Magenta => (214u8, 112u8, 214u8),
+        .Cyan => (41u8, 184u8, 219u8),
+        .White => (255u8, 255u8, 255u8),
+    }
+}

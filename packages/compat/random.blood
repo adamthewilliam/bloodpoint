@@ -1,0 +1,91 @@
+/// Random decks: some the way people write them, and some that are a mess.
+namespace bloodpoint.compat
+
+/// Markup that is complete.
+priv const TIDY: [str; 20] = [
+    "word", "some longer text", "é", "你好世界", "👍", "*em*", "**strong**", "***both***", "~~gone~~", "`code here`", "**bold `code`**",
+    "[link](http://a.b)", "[**bold** link](http://a.b)", "[^1]", "<span style=\"color: red\">red</span>", "^up^", "\\*", "&amp;", "http://a.b/c", "x@y.z",
+]
+
+/// Anything, so that most of it ends up incomplete.
+priv const INLINE: [str; 36] = [
+    "word", "a longer piece of text", " ", " ", "é", "你好世界", "👍🏽", "*em*", "**strong**", "***both***", "~~gone~~", "`code here`",
+    "[link](http://a.b)", "[^1]", "<span style=\"color: red\">red</span>", "<sup>up</sup>", "\\*", "&amp;", "&#27;", "\n", "  \n", "x@y.z",
+    "*", "_", "`", "[", "]", "](", "<", ">", "|", "\\", "^", "~", "\u{200d}", "\u{1b}[2J",
+]
+
+priv const COMMANDS: [str; 23] = [
+    "pause", "end_slide", "column_layout: [1, 2]", "column_layout: [1]", "column: 0", "column: 1", "reset_layout", "jump_to_middle",
+    "new_line", "new_lines: 3", "incremental_lists: true", "incremental_tables: true", "no_footer", "font_size: 2", "font_size: 1",
+    "alignment: center", "alignment: right", "alignment: left", "skip_slide", "list_item_newlines: 2", "speaker_note: hi", "nonsense", "// ordinary",
+]
+
+priv const SETTINGS: [str; 12] = [
+    "title: A **title**", "sub_title: Sub", "author: Me", "date: today", "event: Here", "location: There",
+    "options:\n  implicit_slide_ends: true", "options:\n  end_slide_shorthand: true\n  incremental_lists: true", "theme:\n  name: light",
+    "theme:\n  name: terminal-dark", "theme:\n  name: catppuccin-mocha\n  override:\n    default:\n      margin:\n        percent: 2",
+    "theme:\n  override:\n    code:\n      line_numbers: true",
+]
+
+priv const CODE: [str; 7] = [
+    "```rust\nfn main() {\n    println!(\"hi\");\n}\n```", "```python {1|2-3|all}\nx = 1\n\ty = 2\n# c\n```",
+    "```sh +line_numbers\nls\n\necho hi\n```", "```\nplain\n```", "```rust +exec\n# hidden\nshown\n```",
+    "```rust +no_background\nx\n```", "```\nnot closed",
+]
+
+priv fn one(mut rng: std.rand.Rng, choices: [str]) -> str { choices[rng.below(choices.len())].clone() }
+
+priv fn text(mut rng: std.rand.Rng, tidy: bool) -> str {
+    let out = ""
+    if tidy {
+        for i in 0..1 + rng.below(7) {
+            if i > 0 { out.push(one(mut rng, [" ", " ", " ", ", ", "\n"])) }
+            out.push(one(mut rng, TIDY))
+        }
+        out.push(one(mut rng, ["", ".", "?"]))
+        return out
+    }
+    for _ in 0..1 + rng.below(6) { out.push(one(mut rng, INLINE)) }
+    out
+}
+
+priv fn block(mut rng: std.rand.Rng, tidy: bool) -> str {
+    match rng.below(14) {
+        0 => "${text(mut rng, tidy).replace("\n", " ")}\n===",
+        1 => "${bloodpoint.core.repeated("#", 1 + rng.below(6))} ${text(mut rng, tidy).replace("\n", " ")}",
+        2 | 3 => {
+            let out = ""
+            let depth: u64 = 0
+            for _ in 0..1 + rng.below(4) {
+                out.push("${bloodpoint.core.spaces(if tidy { depth * 4 } else { rng.below(3) * 2 })}${one(mut rng, ["*", "1.", "2)", "- [ ]"])} ${text(mut rng, tidy).replace("\n", " ")}\n")
+                depth = rng.below(depth + 2)
+            }
+            out
+        }
+        4 => "> ${text(mut rng, tidy).replace("\n", "\n> ")}",
+        5 => "> [!${one(mut rng, ["note", "tip", "warning", "caution", "important"])}]\n> ${text(mut rng, tidy).replace("\n", " ")}",
+        6 => {
+            let cell = one(mut rng, ["a", "**b**", "你好", "long cell of text"])
+            "| ${cell} | x |\n| ${one(mut rng, ["-", ":-:", "-:"])} | - |\n| y | ${one(mut rng, ["z", "`c`", "你"])} |"
+        }
+        7 => one(mut rng, CODE),
+        8 => "---",
+        9 | 10 => "<!-- ${one(mut rng, COMMANDS)} -->",
+        _ => text(mut rng, tidy),
+    }
+}
+
+/// The same seed always gives the same deck.
+pub fn random_deck(seed: u64, tidy: bool) -> str {
+    let rng = std.rand.seeded(seed)
+    let out = ""
+    if rng.below(3) == 0 {
+        out.push("---\n${one(mut rng, SETTINGS)}\n---\n\n")
+    }
+    for _ in 0..rng.below(8) {
+        out.push(block(mut rng, tidy))
+        out.push(if tidy { "\n\n" } else { one(mut rng, ["\n\n", "\n\n", "\n\n", "\n"]) })
+    }
+    if tidy || rng.below(10) == 0 { out.push("[^1]: a *note*\n") }
+    out
+}

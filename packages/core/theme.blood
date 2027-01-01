@@ -1,0 +1,408 @@
+/// How a deck looks. Reads the reference program's theme files.
+namespace bloodpoint.core
+
+/// Something wrong with a theme, such as an unknown color.
+pub struct ThemeError { why: str }
+
+@derive(Copy, Eq, Show)
+pub enum Margin { Fixed(u64), Percent(u64) }
+
+pub fn Margin.cells(m: Margin, width: u64) -> u64 {
+    match m {
+        .Fixed(n) => n,
+        // Rounded up, like the reference program.
+        .Percent(p) => (width * p + 99) / 100,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Alignment {
+    Left { margin: Margin }
+    Right { margin: Margin }
+    Center { minimum_margin: Margin, minimum_size: u64 }
+}
+
+pub const LEFT: Alignment = Alignment.Left { margin: .Fixed(0) }
+pub const RIGHT: Alignment = Alignment.Right { margin: .Fixed(0) }
+pub const CENTER: Alignment = Alignment.Center { minimum_margin: .Fixed(0), minimum_size: 0 }
+
+/// What an element is, which decides how it's aligned.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    SlideTitle
+    Heading(u64)
+    Body
+    TalkTitle
+    TalkSubtitle
+    TalkEvent
+    TalkLocation
+    TalkDate
+    TalkAuthor
+    Table
+    Quote
+}
+
+/// A named look for one kind of text.
+@derive(Eq, Show)
+pub struct Look { style: Style, align: Option<Alignment>, prefix: str }
+
+@derive(Eq, Show)
+pub struct AlertLook { style: Style, title: str, icon: str }
+
+@derive(Eq, Show)
+pub enum FooterPart { Template(str), Image(str) }
+
+@derive(Eq, Show)
+pub enum Footer {
+    Template { left: Option<FooterPart>, center: Option<FooterPart>, right: Option<FooterPart>, style: Style, height: u64 }
+    Progress { character: str, style: Style }
+    None
+}
+
+pub fn Footer.height(f: Footer) -> u64 { if f is .Template { height, .. } { height } else { 3 } }
+
+@derive(Copy, Eq, Show)
+pub enum Fit { Cover, Contain, Stretch }
+
+@derive(Eq, Show)
+pub struct Background { path: str, opacity: u64, fit: Fit }
+
+@derive(Copy, Eq, Show)
+pub struct Padding { horizontal: u64, vertical: u64 }
+
+/// The theme's own names for colors.
+@derive(Eq, Show)
+pub struct Palette { colors: Vec<(str, Color)>, classes: Vec<(str, Option<Color>, Option<Color>)> }
+
+@derive(Eq, Show)
+pub struct Theme {
+    palette: Palette
+    base: Style
+    align: Alignment
+    margin: Margin
+    background: Option<Background>
+    column_margin: Margin
+    slide_title: Look
+    title_separator: bool
+    title_padding_top: u64
+    title_padding_bottom: u64
+    headings: Vec<Look>
+    inline_code: Style
+    bold: Style
+    italics: Style
+    table_align: Option<Alignment>
+    quote: Look
+    quote_prefix: Style
+    alert: Look
+    alerts: Vec<AlertLook>
+    talk_title: Look
+    talk_subtitle: Look
+    talk_event: Look
+    talk_location: Look
+    talk_date: Look
+    talk_author: Look
+    author_below_title: bool
+    intro_footer: bool
+    footer: Footer
+    code_align: Alignment
+    code_theme: str
+    code_padding: Padding
+    code_background: bool
+    code_line_numbers: bool
+    output: Style
+    output_padding: Padding
+    output_running: Style
+    output_success: Style
+    output_failure: Style
+    output_not_started: Style
+    pty: Style
+    pty_standby: Vec<str>
+    pty_cursor: str
+    pty_cursor_highlight: Style
+    modal: Style
+    modal_selection: Style
+    grid: Style
+}
+
+/// The width of a block, which centered text can have a minimum for.
+fn Alignment.widen(a: Alignment, width: u64) -> u64 {
+    if a is .Center { minimum_size, .. } { std.num.max(width, minimum_size) } else { width }
+}
+
+fn Alignment.has_margin(a: Alignment) -> bool {
+    match a {
+        .Left { margin } | .Right { margin } => !margin.is_empty(),
+        .Center { minimum_margin, minimum_size } => !minimum_margin.is_empty() || minimum_size > 0,
+    }
+}
+
+priv fn Margin.is_empty(m: Margin) -> bool { m == .Fixed(0) || m == .Percent(0) }
+
+pub fn Theme.alignment(t: Theme, role: Role) -> Alignment {
+    let own: Option<Alignment> = match role {
+        .SlideTitle => t.slide_title.align,
+        .Heading(level) => t.headings[level - 1].align,
+        .Body => .Some(t.align),
+        .TalkTitle => t.talk_title.align,
+        .TalkSubtitle => t.talk_subtitle.align,
+        .TalkEvent => t.talk_event.align,
+        .TalkLocation => t.talk_location.align,
+        .TalkDate => t.talk_date.align,
+        .TalkAuthor => t.talk_author.align,
+        .Table => t.table_align,
+        .Quote => t.quote.align,
+    }
+    own ?? t.align
+}
+
+// --- Colors -------------------------------------------------------------------------------------
+
+pub fn Palette.resolve(p: Palette, color: RawColor) -> Option<Color> fails { ThemeError } {
+    match color {
+        .Fixed(c) => .Some(c),
+        .Palette(name) => {
+            for (known, c) in p.colors { if known == name { return .Some(c) } }
+            fail ThemeError { why: "undefined palette color '${name}'" }
+        }
+        .ForegroundClass(name) => p.class(name)?.0,
+        .BackgroundClass(name) => p.class(name)?.1,
+    }
+}
+
+priv fn Palette.class(p: Palette, name: str) -> (Option<Color>, Option<Color>) fails { ThemeError } {
+    for (known, fg, bg) in p.classes { if known == name { return (fg, bg) } }
+    fail ThemeError { why: "undefined palette color '${name}'" }
+}
+
+priv fn Palette.optional(p: Palette, color: Option<RawColor>) -> Option<Color> fails { ThemeError } {
+    if color is .Some(c) { p.resolve(c)? } else { .None }
+}
+
+pub fn Palette.style(p: Palette, raw: RawStyle) -> Style fails { ThemeError } {
+    Style {
+        fg: p.optional(raw.fg)?,
+        bg: p.optional(raw.bg)?,
+        bold: raw.bold,
+        italics: raw.italics,
+        code: raw.code,
+        strikethrough: raw.strikethrough,
+        underlined: raw.underlined,
+        superscript: raw.superscript,
+        size: raw.size,
+    }
+}
+
+// --- Reading ------------------------------------------------------------------------------------
+
+priv const SECTIONS: [str; 22] = [
+    "extends", "slide_title", "code", "execution_output", "pty_output", "inline_code", "bold", "italics", "italic", "table",
+    "block_quote", "alert", "default", "column_layout", "headings", "intro_slide", "footer", "typst", "mermaid", "d2", "modals",
+    "layout_grid",
+]
+
+priv fn check_sections(t: Tree) fails { ThemeError } {
+    for key in t.keys() {
+        let known = key == "palette"
+        for s in SECTIONS { if s == key { known = true } }
+        if !known { fail ThemeError { why: "unknown field `${key}`" } }
+    }
+}
+
+priv fn raw_color(t: Tree) -> Option<RawColor> fails { ThemeError } {
+    let .Some(text) = t.text() else { return .None }
+    let .Some(color) = RawColor.parse(text) else { fail ThemeError { why: "invalid color '${text}'" } }
+    .Some(color)
+}
+
+/// The colors under `colors:`, as a style.
+priv fn colors(t: Tree, p: Palette) -> Style fails { ThemeError } {
+    Style { fg: p.optional(raw_color(t.get("foreground"))?)?, bg: p.optional(raw_color(t.get("background"))?)? }
+}
+
+priv fn margin(t: Tree) -> Option<Margin> fails { ThemeError } {
+    if t.is_empty() { return .None }
+    if t.get("fixed").number() is .Some(n) { return .Some(.Fixed(n)) }
+    if t.get("percent").number() is .Some(n) { return .Some(.Percent(n)) }
+    fail ThemeError { why: "a margin needs either `fixed` or `percent`" }
+}
+
+priv fn alignment(t: Tree) -> Option<Alignment> fails { ThemeError } {
+    let .Some(kind) = t.get("alignment").text() else { return .None }
+    match kind {
+        "left" => .Some(.Left { margin: margin(t.get("margin"))? ?? Margin.Fixed(0) }),
+        "right" => .Some(.Right { margin: margin(t.get("margin"))? ?? Margin.Fixed(0) }),
+        "center" => .Some(.Center {
+            minimum_margin: margin(t.get("minimum_margin"))? ?? Margin.Fixed(0),
+            minimum_size: t.get("minimum_size").number() ?? 0,
+        }),
+        other => fail ThemeError { why: "unknown alignment '${other}'" },
+    }
+}
+
+priv fn padding(t: Tree) -> Padding {
+    Padding { horizontal: t.get("horizontal").number() ?? 0, vertical: t.get("vertical").number() ?? 0 }
+}
+
+priv fn look(t: Tree, p: Palette, font_sizes: bool) -> Look fails { ThemeError } {
+    let style = colors(t.get("colors"), p)?
+    style.bold = t.get("bold").boolean() ?? false
+    style.italics = t.get("italics").boolean() ?? t.get("italic").boolean() ?? false
+    style.underlined = t.get("underlined").boolean() ?? false
+    if font_sizes { style.size = std.num.clamp(t.get("font_size").number() ?? 1, 1, 7).to_u8() }
+    Look { style, align: alignment(t)?, prefix: t.get("prefix").text() ?? "" }
+}
+
+priv fn palette(t: Tree) -> Palette fails { ThemeError } {
+    let p = Palette { colors: [], classes: [] }
+    let named = t.get("colors")
+    for name in named.keys() {
+        let .Some(.Fixed(color)) = raw_color(named.get(name))? else {
+            fail ThemeError { why: "palette cannot contain other palette colors" }
+        }
+        p.colors.push((name.clone(), color))
+    }
+    let classes = t.get("classes")
+    for name in classes.keys() {
+        let style = colors(classes.get(name), p)?
+        p.classes.push((name.clone(), style.fg, style.bg))
+    }
+    p
+}
+
+priv fn footer_part(t: Tree) -> Option<FooterPart> fails { ThemeError } {
+    if t.is_empty() { return .None }
+    if t.text() is .Some(text) { return .Some(.Template(text.clone())) }
+    if t.get("image").text() is .Some(path) { return .Some(.Image(path.clone())) }
+    fail ThemeError { why: "a footer needs text or an `image`" }
+}
+
+priv fn footer(t: Tree, p: Palette) -> Footer fails { ThemeError } {
+    let style = colors(t.get("colors"), p)?
+    match t.get("style").text() ?? "template" {
+        "template" => .Template {
+            left: footer_part(t.get("left"))?,
+            center: footer_part(t.get("center"))?,
+            right: footer_part(t.get("right"))?,
+            style,
+            height: t.get("height").number() ?? 3,
+        },
+        "progress_bar" => .Progress { character: t.get("character").text() ?? "█", style },
+        "empty" => .None,
+        other => fail ThemeError { why: "unknown footer style '${other}'" },
+    }
+}
+
+priv fn background(t: Tree) -> Option<Background> fails { ThemeError } {
+    if t.is_empty() { return .None }
+    let .Some(path) = t.get("path").text() else { fail ThemeError { why: "a background image needs a `path`" } }
+    let .Some(fit) = Fit.parse(t.get("fit").text() ?? "cover") else { fail ThemeError { why: "unknown background fit" } }
+    .Some(Background { path, opacity: std.num.min(t.get("opacity").number() ?? 100, 100), fit })
+}
+
+pub fn Fit.parse(text: str) -> Option<Fit> {
+    match text { "cover" => .Some(.Cover), "contain" => .Some(.Contain), "stretch" => .Some(.Stretch), _ => .None }
+}
+
+priv fn alert_look(t: Tree, p: Palette, base: Style, title: str, icon: str, color: Color) -> AlertLook fails { ThemeError } {
+    let style = base
+    style.fg = .Some(p.optional(raw_color(t.get("color"))?)? ?? color)
+    AlertLook { style, title: t.get("title").text() ?? title.clone(), icon: t.get("icon").text() ?? icon.clone() }
+}
+
+pub fn Theme.read(t: Tree, font_sizes: bool) -> Theme fails { ThemeError } {
+    check_sections(t)?
+    let p = palette(t.get("palette"))?
+    let default = t.get("default")
+    let base = colors(default.get("colors"), p)?
+    let headings: Vec<Look> = []
+    for level in 1..=6u64 { headings.push(look(t.get("headings").get("h${level}"), p, font_sizes)?) }
+
+    let quote_tree = t.get("block_quote")
+    let quote = look(quote_tree, p, false)?
+    if quote_tree.get("prefix").is_empty() { quote.prefix = BAR.clone() }
+    let quote_prefix = quote.style
+    if p.optional(raw_color(quote_tree.get("colors").get("prefix"))?)? is .Some(c) { quote_prefix.fg = .Some(c) }
+
+    let alert_tree = t.get("alert")
+    let alert = look(alert_tree, p, false)?
+    alert.style = colors(alert_tree.get("base_colors"), p)?
+    if alert_tree.get("prefix").is_empty() { alert.prefix = BAR.clone() }
+    let kinds = alert_tree.get("styles")
+    let alerts = [
+        alert_look(kinds.get("note"), p, alert.style, "Note", "\u{f02fd}", .Blue)?,
+        alert_look(kinds.get("tip"), p, alert.style, "Tip", "\u{f400}", .Green)?,
+        alert_look(kinds.get("important"), p, alert.style, "Important", "\u{eb42}", .Cyan)?,
+        alert_look(kinds.get("warning"), p, alert.style, "Warning", "\u{ea6c}", .Yellow)?,
+        alert_look(kinds.get("caution"), p, alert.style, "Caution", "\u{f0ce6}", .Red)?,
+    ]
+
+    let intro = t.get("intro_slide")
+    let output = t.get("execution_output")
+    let status = output.get("status")
+    let pty = t.get("pty_output")
+    let code = t.get("code")
+    let title = t.get("slide_title")
+
+    let modal = base
+    modal.merge(colors(t.get("modals").get("colors"), p)?)
+    let modal_selection = modal
+    modal_selection.bold = true
+    modal_selection.merge(colors(t.get("modals").get("selection_colors"), p)?)
+    let grid = base
+    if p.optional(raw_color(t.get("layout_grid").get("color"))?)? is .Some(c) { grid.fg = .Some(c) }
+    let italics = if t.get("italics").is_empty() { t.get("italic") } else { t.get("italics") }
+
+    Theme {
+        base,
+        align: alignment(default)? ?? LEFT,
+        margin: margin(default.get("margin"))? ?? Margin.Fixed(0),
+        background: background(default.get("background_image"))?,
+        column_margin: margin(t.get("column_layout").get("margin"))? ?? Margin.Fixed(0),
+        slide_title: look(title, p, font_sizes)?,
+        title_separator: title.get("separator").boolean() ?? false,
+        title_padding_top: title.get("padding_top").number() ?? 0,
+        title_padding_bottom: title.get("padding_bottom").number() ?? 0,
+        headings,
+        inline_code: colors(t.get("inline_code").get("colors"), p)?,
+        bold: colors(t.get("bold").get("colors"), p)?,
+        italics: colors(italics.get("colors"), p)?,
+        table_align: alignment(t.get("table"))?,
+        quote,
+        quote_prefix,
+        alert,
+        alerts: alerts.to_vec(),
+        talk_title: look(intro.get("title"), p, font_sizes)?,
+        talk_subtitle: look(intro.get("subtitle"), p, false)?,
+        talk_event: look(intro.get("event"), p, false)?,
+        talk_location: look(intro.get("location"), p, false)?,
+        talk_date: look(intro.get("date"), p, false)?,
+        talk_author: look(intro.get("author"), p, false)?,
+        author_below_title: intro.get("author").get("positioning").text() == .Some("below_title"),
+        intro_footer: intro.get("footer").boolean() ?? false,
+        footer: footer(t.get("footer"), p)?,
+        code_align: alignment(code)? ?? LEFT,
+        code_theme: code.get("theme_name").text() ?? "base16-eighties.dark",
+        code_padding: padding(code.get("padding")),
+        code_background: code.get("background").boolean() ?? true,
+        code_line_numbers: code.get("line_numbers").boolean() ?? false,
+        output: colors(output.get("colors"), p)?,
+        output_padding: padding(output.get("padding")),
+        output_running: colors(status.get("running"), p)?,
+        output_success: colors(status.get("success"), p)?,
+        output_failure: colors(status.get("failure"), p)?,
+        output_not_started: colors(status.get("not_started"), p)?,
+        pty: colors(pty.get("colors"), p)?,
+        pty_standby: PLAY.lines(),
+        pty_cursor: pty.get("cursor").get("symbol").text() ?? "█",
+        pty_cursor_highlight: colors(pty.get("cursor").get("highlight_colors"), p)?,
+        modal,
+        modal_selection,
+        grid,
+        palette: p,
+    }
+}
+
+priv const BAR: str = "▍ "
+
+/// The picture shown before a terminal starts.
+priv const PLAY: str = "⠀⠀⠀⠀⠀⠀⠀⢀⣠⣤⣤⣶⣶⣶⣶⣤⣤⣄⡀⠀⠀⠀⠀⠀⠀⠀\n⠀⠀⠀⠀⢀⣤⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⣤⡀⠀⠀⠀⠀\n⠀⠀⠀⣴⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⠀⠀⠀\n⠀⢀⣾⣿⣿⣿⣿⣿⣿⣿⡿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⡀⠀\n⠀⣾⣿⣿⣿⣿⣿⣿⣿⣿⡇⠈⠙⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⠀\n⢠⣿⣿⣿⣿⣿⣿⣿⣿⣿⡇⠀⠀⠀⠈⠻⢿⣿⣿⣿⣿⣿⣿⣿⣿⡄\n⢸⣿⣿⣿⣿⣿⣿⣿⣿⣿⡇⠀⠀⠀⠀⠀⠀⣉⣿⣿⣿⣿⣿⣿⣿⡇\n⠘⣿⣿⣿⣿⣿⣿⣿⣿⣿⡇⠀⠀⠀⢀⣴⣾⣿⣿⣿⣿⣿⣿⣿⣿⠃\n⠀⢿⣿⣿⣿⣿⣿⣿⣿⣿⡇⢀⣠⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡿⠀\n⠀⠈⢿⣿⣿⣿⣿⣿⣿⣿⣷⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡿⠁⠀\n⠀⠀⠀⠻⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠟⠀⠀⠀\n⠀⠀⠀⠀⠈⠛⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡿⠛⠁⠀⠀⠀⠀\n⠀⠀⠀⠀⠀⠀⠀⠈⠙⠛⠛⠿⠿⠿⠿⠛⠛⠋⠁⠀⠀⠀⠀⠀⠀⠀"

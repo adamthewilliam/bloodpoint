@@ -1,0 +1,186 @@
+/// The talk's pictures, decoded, and which of them the terminal already has.
+namespace bloodpoint.app
+
+priv struct Moment { picture: bloodpoint.term.Picture, delay_ns: u64 }
+
+/// One image file. Only GIFs have more than one moment.
+priv struct Reel { moments: Vec<Moment>, total_ns: u64 }
+
+pub struct Gallery {
+    reels: Vec<Option<Reel>>
+    /// The shapes of each image that is a drawing, and nothing for others.
+    shapes: Vec<str>
+    /// Drawings that were drawn again because they are shown larger, and which image they are.
+    redrawn: Vec<(u64, bloodpoint.term.Picture)>
+    /// The image, moment, opacity and width that each number in the terminal stands for.
+    sent: Vec<(u64, u64, u64, u64)>
+    started_ns: u64
+}
+
+/// Enough for a photo from a phone, but not for a file made to fill the memory.
+priv const MOST_PIXELS: u64 = 50_000_000
+
+/// All moments of a GIF together stay below this.
+priv const MOST_GIF_PIXELS: u64 = 200_000_000
+
+pub fn Gallery.new(now: u64) -> Gallery { Gallery { reels: [], shapes: [], redrawn: [], sent: [], started_ns: now } }
+
+priv fn rgba(i: image.Image) -> bloodpoint.term.Picture {
+    bloodpoint.term.Picture { width: i.w.to_u64(), height: i.h.to_u64(), pixels: i.pixels.clone() }
+}
+
+priv fn read_reel(bytes: [u8]) -> Reel fails { image.Error } {
+    let caps = image.Caps { max_pixels: MOST_PIXELS }
+    let moments: Vec<Moment> = []
+    let total: u64 = 0
+    if bytes.len() > 4 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' {
+        let reader = image.gif_open(bytes, caps)?
+        let pixels: u64 = 0
+        while image.gif_next(bytes, mut reader)? is .Some(next) {
+            // Like browsers, treat a missing delay as a tenth of a second.
+            let delay = if next.delay_ms < 20 { 100u64 } else { next.delay_ms.to_u64() }
+            let picture = rgba(reader.frame())
+            pixels += picture.width * picture.height
+            if pixels > MOST_GIF_PIXELS { break }
+            moments.push(Moment { picture, delay_ns: delay * 1_000_000 })
+            total += delay * 1_000_000
+        }
+    }
+    if moments.is_empty() { moments.push(Moment { picture: rgba(image.decode(bytes, caps)?), delay_ns: 0 }) }
+    Reel { moments, total_ns: total }
+}
+
+/// Decodes images the talk has gained since the last time.
+pub fn Gallery.update(mut g: Gallery, talk: bloodpoint.core.Talk) {
+    for i in g.reels.len()..talk.images.len() {
+        g.shapes.push(talk.images[i].shapes.clone())
+        g.reels.push(try { .Some(read_reel(talk.images[i].bytes)?) } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None })
+    }
+}
+
+/// Which moment of an image is showing, and how long until the next. Still images have no next.
+pub fn Gallery.moment(g: Gallery, index: u64, now: u64) -> (u64, Option<u64>) {
+    if index >= g.reels.len() { return (0, .None) }
+    let .Some(reel) = g.reels[index] else { return (0, .None) }
+    if reel.moments.len() < 2 || reel.total_ns == 0 { return (0, .None) }
+    let at = (now - g.started_ns) % reel.total_ns
+    for i in 0..reel.moments.len() {
+        if at < reel.moments[i].delay_ns { return (i, .Some(reel.moments[i].delay_ns - at)) }
+        at -= reel.moments[i].delay_ns
+    }
+    (0, .None)
+}
+
+pub fn Gallery.picture(g: Gallery, index: u64, moment: u64) -> Option<bloodpoint.term.Picture> {
+    if index >= g.reels.len() { return .None }
+    let .Some(reel) = g.reels[index] else { return .None }
+    .Some(reel.moments[moment].picture.clone())
+}
+
+/// The picture to show somewhere. A drawing that would be enlarged is drawn again with more pixels.
+pub fn Gallery.sharp(mut g: Gallery, shown: bloodpoint.core.Shown, moment: u64, screen: bloodpoint.core.Screen) -> Option<bloodpoint.term.Picture> {
+    let .Some(picture) = g.picture(shown.image, moment) else { return .None }
+    if shown.image >= g.shapes.len() || g.shapes[shown.image].is_empty() { return .Some(picture) }
+    let wide = shown.at.columns * screen.pixel_width / std.num.max(screen.size.width, 1)
+    // Whole steps, so that resizing a window doesn't draw it again for every pixel.
+    let times = (wide + picture.width - 1) / std.num.max(picture.width, 1)
+    if times < 2 { return .Some(picture) }
+    for (image, larger) in g.redrawn { if image == shown.image && larger.width == picture.width * times { return .Some(larger.clone()) } }
+    // The picture that is there is good enough when a larger one can't be made.
+    let larger = rgba(bloodpoint.diagram.redraw(g.shapes[shown.image], picture.width * times, picture.height * times) catch {
+        bloodpoint.diagram.CantDraw { .. } => return .Some(picture)
+    })
+    g.redrawn.push((shown.image, larger.clone()))
+    .Some(larger)
+}
+
+/// The moments of all images on a frame, and when the first of them ends.
+pub fn Gallery.moments(g: Gallery, frame: bloodpoint.core.Frame, now: u64) -> (Vec<u64>, Option<u64>) {
+    let moments: Vec<u64> = []
+    let next: Option<u64> = .None
+    for shown in frame.images {
+        let (moment, left) = g.moment(shown.image, now)
+        moments.push(moment)
+        if left is .Some(ns) { next = .Some(std.num.min(next ?? ns, ns)) }
+    }
+    (moments, next)
+}
+
+/// An image that a terminal such as Kitty has, and what it shows of it.
+pub struct Held { id: u64, shown: bloodpoint.core.Shown, part: bloodpoint.term.Part }
+
+/// A frame's images, and the bytes that send those the terminal doesn't have yet.
+pub fn Gallery.hold(mut g: Gallery, frame: bloodpoint.core.Frame, moments: [u64], screen: bloodpoint.core.Screen) -> (Vec<Held>, str) {
+    let held: Vec<Held> = []
+    let out = ""
+    for i in 0..frame.images.len() {
+        let shown = frame.images[i]
+        let .Some(picture) = g.sharp(shown, moments[i], screen) else { continue }
+        let key = (shown.image, moments[i], shown.opacity, picture.width)
+        let id: u64 = 0
+        for j in 0..g.sent.len() { if g.sent[j] == key { id = j + 1 } }
+        if id == 0 {
+            g.sent.push(key)
+            id = g.sent.len()
+            let sent = picture.clone()
+            if shown.opacity < 100 {
+                for p in 0..sent.pixels.len() / 4 { sent.pixels[p * 4 + 3] = (sent.pixels[p * 4 + 3].to_u64() * shown.opacity / 100).to_u8() }
+            }
+            let drawing = shown.image < g.shapes.len() && !g.shapes[shown.image].is_empty()
+            let file: Option<Vec<u8>> = if drawing {
+                try { .Some(image.png_encode(image.Image { w: sent.width.to_u32(), h: sent.height.to_u32(), pixels: sent.pixels.clone() })?) } catch {
+                    image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None
+                }
+            } else { .None }
+            out.push(if file is .Some(png) { bloodpoint.term.kitty_send_png(id, png) } else { bloodpoint.term.kitty_send(id, sent.pixels, sent.width, sent.height) })
+        }
+        let whole = bloodpoint.term.Part { x: 0, y: 0, width: picture.width, height: picture.height }
+        held.push(Held { id, shown, part: if shown.cover { picture.middle(screen.pixel_width, screen.pixel_height) } else { whole } })
+    }
+    (held, out)
+}
+
+/// Bytes that show a frame's images in terminals that keep images, such as Kitty and Ghostty.
+pub fn Gallery.kitty(mut g: Gallery, frame: bloodpoint.core.Frame, moments: [u64], screen: bloodpoint.core.Screen) -> str {
+    let (held, out) = g.hold(frame, moments, screen)
+    for h in held { out.push(bloodpoint.term.kitty_place(h.id, h.shown.at, if h.shown.cover { .Some(h.part) } else { .None })) }
+    out
+}
+
+/// Bytes that show a frame's images in terminals that draw them once, like text.
+pub fn Gallery.stamped(
+    mut g: Gallery,
+    frame: bloodpoint.core.Frame,
+    moments: [u64],
+    screen: bloodpoint.core.Screen,
+    protocol: bloodpoint.term.ImageProtocol,
+) -> str {
+    let out = ""
+    let cell_width = std.num.max(screen.pixel_width / std.num.max(screen.size.width, 1), 1)
+    let cell_height = std.num.max(screen.pixel_height / std.num.max(screen.size.height, 1), 1)
+    for i in 0..frame.images.len() {
+        let shown = frame.images[i]
+        if shown.at.row >= screen.size.height { continue }
+        let .Some(picture) = g.sharp(shown, moments[i], screen) else { continue }
+        let (width, height) = (shown.at.columns * cell_width, shown.at.rows * cell_height)
+        let part = if shown.cover { picture.middle(width, height) } else {
+            bloodpoint.term.Part { x: 0, y: 0, width: picture.width, height: picture.height }
+        }
+        let sized = picture.sized(part, width, height, shown.opacity)
+        if protocol == .Sixel {
+            out.push(bloodpoint.term.sixel_place(sized, shown.at))
+        } else {
+            let file = image.png_encode(image.Image { w: width.to_u32(), h: height.to_u32(), pixels: sized.pixels }) catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => continue }
+            out.push(bloodpoint.term.iterm2_place(file, shown.at))
+        }
+    }
+    out
+}
+
+/// Draws a frame's images as colored blocks.
+pub fn Gallery.blocks(g: Gallery, mut frame: bloodpoint.core.Frame, moments: [u64]) {
+    let images = frame.images.clone()
+    for i in 0..images.len() {
+        if g.picture(images[i].image, moments[i]) is .Some(picture) { bloodpoint.term.paint_blocks(mut frame, images[i], picture) }
+    }
+}

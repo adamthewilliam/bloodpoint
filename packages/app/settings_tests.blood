@@ -1,0 +1,29 @@
+namespace bloodpoint.app
+
+priv fn refused_settings(text: str) -> str {
+    let _ = Settings.parse(text) catch { BadSettings { why } => return why }
+    "accepted"
+}
+
+test "settings are read" {
+    let s = Settings.parse("defaults:\n  theme: light\n  max_columns: 100\n  max_columns_alignment: left\noptions:\n  implicit_slide_ends: true\nbindings:\n  next: [\"x\"]\nsnippet:\n  exec:\n    enable: true\ntransition:\n  duration_millis: 500\n  animation:\n    style: fade\n")?
+    assert s.theme == .Some("light") && s.max_columns == 100 && s.columns_align == "left"
+    assert s.options.implicit_slide_ends && s.options.enable_snippet_execution && !s.options.enable_snippet_execution_replace
+    assert s.keys.next == ["x"]
+    assert s.transition == .Some(bloodpoint.core.Transition { animation: .Fade, duration_ms: 500, frames: 30 })
+    assert Settings.parse("defaults:\n  theme:\n    dark: a\n    light: b\n")?.light_theme == .Some("b")
+}
+
+test "bad settings say what is wrong" {
+    assert refused_settings("nope: 1\n") == "unknown setting `nope` in the settings"
+    assert refused_settings("options:\n  nope: 1\n") == "unknown field `nope` in `options`"
+    assert refused_settings("bindings:\n  next: [\"g\"]\n") == "conflicting keybindings: g and gg"
+    assert refused_settings("bindings:\n  go_to_slide: [\"x\"]\n") == "go_to_slide needs <number> in `x`"
+    assert refused_settings("defaults:\n  image_protocol: nope\n").starts_with("`image_protocol` must be one of")
+}
+
+test "the blood curtain, and nothing that moves for who doesn't want that" {
+    let s = Settings.parse("transition:\n  animation:\n    style: blood_curtain\n")?
+    assert s.transition == .Some(bloodpoint.core.Transition.usual(.BloodCurtain))
+    assert Settings.parse("reduced_motion: true\ntransition:\n  animation:\n    style: fade\n")?.transition == .None
+}

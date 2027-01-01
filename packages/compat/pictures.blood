@@ -1,0 +1,21 @@
+/// The pictures of `compat/browser/diagrams.md`, saved to notice when they change.
+///
+/// After a change that is meant to be, look at the new ones in `compat/pictures`:
+/// `blood run bloodpoint.compat.pictures.main`
+namespace bloodpoint.compat.pictures
+
+pub fn draw_all() -> Vec<Vec<u8>> needs { std.sys.Fs } fails { bloodpoint.core.DeckError, bloodpoint.core.BadYaml } {
+    let theme = bloodpoint.core.Tree.parse(bloodpoint.core.builtin_theme("dark") ?? "")?
+    let talk = provide { bloodpoint.runner.Files.Disk } {
+        bloodpoint.core.Talk.open("compat/browser/diagrams.md", bloodpoint.core.Setup { theme })?
+    }
+    talk.images.map { i => i.bytes.clone() }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, bloodpoint.core.DeckError, bloodpoint.core.BadYaml } {
+    provide { std.sys.Host } {
+        let all = draw_all()?
+        for i in 0..all.len() { std.sys.Fs.write("compat/pictures/${i + 1}.png", all[i])? }
+        0
+    }
+}

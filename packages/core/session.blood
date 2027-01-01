@@ -1,0 +1,69 @@
+/// Where the presenter is in a talk, and what the keys change about it.
+namespace bloodpoint.core
+
+@derive(Copy, Eq, Show)
+pub enum BoxKind { None, Slides, Keys }
+
+@derive(Copy, Eq, Show)
+pub struct Session { at: At = At {}, box: BoxKind = .None }
+
+/// How a command changed the screen.
+@derive(Copy, Eq, Show)
+pub enum Change {
+    None
+    Redraw
+    /// The next slide, which can be animated.
+    Forward
+    /// The previous slide, which can be animated.
+    Back
+}
+
+/// Moves through the talk or opens a box. Commands about running and quitting aren't for a session.
+pub fn Session.act(mut s: Session, talk: Talk, command: Command) -> Change {
+    let before = s
+    match command {
+        .Next => {
+            if talk.next(s.at) is .Some(at) { s.at = at }
+            if s.at.slide != before.at.slide { return .Forward }
+        }
+        .Previous => {
+            if talk.previous(s.at) is .Some(at) { s.at = at }
+            if s.at.slide != before.at.slide { return .Back }
+        }
+        .NextFast => {
+            if s.at.slide + 1 < talk.slides.len() {
+                s.at = At { slide: s.at.slide + 1 }
+            } else if talk.options.cycle_presentation {
+                s.at = At {}
+            }
+        }
+        .PreviousFast => { s.at = At { slide: if s.at.slide > 0 { s.at.slide - 1 } else { 0 } } }
+        .First => { s.at = At {} }
+        .Last => { s.at = At { slide: talk.slides.len() - 1 } }
+        .GoTo(number) => {
+            let slide = if number > 0 { number - 1 } else { 0 }
+            if slide < talk.slides.len() { s.at = At { slide } }
+        }
+        .SkipPauses => { s.at.step = talk.slides[s.at.slide].steps() - 1 }
+        .ToggleSlides => { s.box = if s.box == .Slides { .None } else { .Slides } }
+        .ToggleKeys => { s.box = if s.box == .Keys { .None } else { .Keys } }
+        .CloseBox => { s.box = .None }
+        _ => {}
+    }
+    if s == before { .None } else { .Redraw }
+}
+
+/// Moves to a place that may not exist anymore, for example after the deck was changed.
+pub fn Session.keep_place(mut s: Session, talk: Talk) {
+    s.at.slide = std.num.min(s.at.slide, talk.slides.len() - 1)
+    s.at.step = std.num.min(s.at.step, talk.slides[s.at.slide].steps() - 1)
+}
+
+/// The steps that draw the open box, if any.
+pub fn Session.box_ops(s: Session, talk: Talk, screen: Screen, keys: Keys) -> Vec<Op> {
+    match s.box {
+        .None => [],
+        .Slides => talk.slide_list(s.at.slide, screen),
+        .Keys => talk.key_list(keys.rows()),
+    }
+}

@@ -1,0 +1,33 @@
+1337|191919 f8f8f2 6d6d6d ff5e5e ff5e5e fbe3bf fdb082 ff8942 8cdaff e9fdac ffb2f9 fbdfb5 f8f8f2 e9fdac ff5e5e 97d8ea a6e22e f92672
+Catppuccin Frappe|303446 c6d0f5 949cbb ca9ee6 81c8be a6d189 ef9f76 e78284 8caaee 8caaee e5c890 ca9ee6 949cbb c6d0f5 8caaee e5c890 c6d0f5 c6d0f5
+Catppuccin Latte|eff1f5 4c4f69 7c7f93 8839ef 179299 40a02b fe640b d20f39 1e66f5 1e66f5 df8e1d 8839ef 7c7f93 4c4f69 1e66f5 df8e1d 4c4f69 4c4f69
+Catppuccin Macchiato|24273a cad3f5 939ab7 c6a0f6 8bd5ca a6da95 f5a97f ed8796 8aadf4 8aadf4 eed49f c6a0f6 939ab7 cad3f5 8aadf4 eed49f cad3f5 cad3f5
+Catppuccin Mocha|1e1e2e cdd6f4 9399b2 cba6f7 94e2d5 a6e3a1 fab387 f38ba8 89b4fa 89b4fa f9e2af cba6f7 9399b2 cdd6f4 89b4fa f9e2af cdd6f4 cdd6f4
+Coldark-Cold|e3eaf2 111b27 3c526d a04900 a04900 116b00 755f00 755f00 7c00aa 111b27 005a8e a04900 111b27 005a8e 006d6d 755f00 116b00 c22f2e
+Coldark-Dark|111b27 e3eaf2 8da1b9 e9ae7e e9ae7e 91d076 e6d37a e6d37a c699e3 e3eaf2 6cb8e6 e9ae7e e3eaf2 6cb8e6 66cccc e6d37a 91d076 cd6660
+dark_neon|000000 ffffff 7c7c7c 66ccff aaaaaa ccff66 ff73fd 99cc99 f8f8f8 c6c5fe ffffb6 cfcb90 ffffff c6c5fe 66ccff 66ccff f8f8f8 f8f8f8
+Dracula|282a36 f8f8f2 6272a4 ff79c6 ff79c6 f1fa8c bd93f9 bd93f9 50fa7b 50fa7b f8f8f2 8be9fd f8f8f2 ffffff ff79c6 50fa7b 50fa7b ff79c6
+GitHub|ffffff 333333 969896 a71d5d a71d5d 183691 0086b3 0086b3 795da3 0086b3 000000 a71d5d 333333 0086b3 63a35c 795da3 003300 770000
+InspiredGitHub|ffffff 323232 969896 a71d5d a71d5d 183691 0086b3 0086b3 795da3 323232 323232 a71d5d 323232 323232 63a35c 795da3 323232 323232
+Monokai Extended|222222 f8f8f2 75715e f92672 f92672 e6db74 be84ff be84ff a6e22e f8f8f2 a6e22e 66d9ef f8f8f2 ffffff f92672 a6e22e a6e22e f92672
+Monokai Extended Bright|272822 f8f8f2 75715e f92672 f92672 e6db74 ae81ff ae81ff a6e22e f8f8f2 f92672 66d9ef f8f8f2 f8f8f2 f92672 a6e22e a6e22e f92672
+Monokai Extended Light|fafafa 49483e 75715e f9005a f9005a 998f2f 684d99 684d99 679c00 49483e 679c00 0089b3 49483e 49483e f9005a 679c00 679c00 f9005a
+Monokai Extended Origin|272822 f8f8f2 75715e f92672 f92672 e6db74 ae81ff ae81ff a6e22e ffffff f8f8f2 66d9ef f8f8f2 ffffff f92672 a6e22e a6e22e f92672
+Nord|2e3440 d8dee9 616e88 81a1c1 81a1c1 a3be8c b48ead 81a1c1 88c0d0 88c0d0 81a1c1 81a1c1 eceff4 d8dee9 81a1c1 8fbcbb a3be8c bf616a
+OneHalfDark|282c34 dcdfe4 5c6370 c678dd c678dd 98c379 e5c07b e5c07b 61afef e06c75 e5c07b c678dd dcdfe4 e06c75 e06c75 e5c07b 98c379 e06c75
+OneHalfLight|fafafa 383a42 a0a1a7 a626a4 a626a4 50a14f c18401 c18401 0184bc e45649 383a42 a626a4 383a42 e45649 e45649 c18401 98c379 e06c75
+Solarized (dark)|002b36 839496 586e75 859900 859900 2aa198 6c71c4 b58900 b58900 b58900 b58900 268bd2 839496 268bd2 268bd2 b58900 859900 dc322f
+Solarized (light)|fdf6e3 657b83 93a1a1 859900 859900 2aa198 6c71c4 b58900 b58900 b58900 b58900 268bd2 657b83 268bd2 268bd2 b58900 859900 dc322f
+Sublime Snazzy|282a36 f8f8f2 686868 ff5c57 ff5c57 f3f99d f1f1f0 5af78e 9aedfe f8f8f2 f8f8f2 9aedfe f8f8f2 f8f8f2 5af78e 9aedfe f8f8f2 f8f8f2
+TwoDark|282c34 abb2bf 5c6370 c678dd abb2bf 98c379 d19a66 d19a66 61afef e06c75 e5c07b c678dd abb2bf e06c75 e06c75 d19a66 98c379 e06c75
+Visual Studio Dark+|1e1e1e dcdcdc 608b4e c586c0 c586c0 d69d85 b5cea8 569cd6 dcdcaa 9cdcfe 4ec9b0 569cd6 dcdcdc 9cdcfe 569cd6 92caf4 dcdcdc dcdcdc
+ansi|none none dark_green dark_magenta dark_magenta dark_green dark_yellow dark_yellow dark_blue none dark_yellow dark_magenta none none dark_red dark_yellow dark_green dark_red
+base16|black grey dark_grey dark_magenta grey dark_green red red dark_blue grey dark_red dark_magenta grey grey dark_red red dark_green dark_red
+base16-256|black grey dark_grey dark_magenta grey dark_green none none dark_blue grey dark_red dark_magenta grey grey dark_red none dark_green dark_red
+base16-eighties.dark|2d2d2d d3d0c8 747369 cc99cc d3d0c8 99cc99 f99157 f99157 6699cc 6699cc d3d0c8 cc99cc d3d0c8 f2777a f2777a f99157 99cc99 f2777a
+base16-mocha.dark|3b3228 d0c8c6 7e705a a89bb9 d0c8c6 beb55b d28b71 d28b71 8ab3b5 8ab3b5 d0c8c6 a89bb9 d0c8c6 cb6077 cb6077 d28b71 beb55b cb6077
+base16-ocean.dark|2b303b c0c5ce 65737e b48ead c0c5ce a3be8c d08770 d08770 8fa1b3 8fa1b3 c0c5ce b48ead c0c5ce bf616a bf616a d08770 a3be8c bf616a
+base16-ocean.light|eff1f5 4f5b66 a7adba b48ead 4f5b66 a3be8c d08770 d08770 8fa1b3 8fa1b3 4f5b66 b48ead 4f5b66 bf616a bf616a d08770 a3be8c bf616a
+gruvbox-dark|282828 fbf1c7 928374 fb4934 8ec07c b8bb26 d3869b d3869b b8bb26 83a598 fabd2f fb4934 fbf1c7 83a598 83a598 fabd2f b8bb26 fb4934
+gruvbox-light|fbf1c7 282828 928374 9d0006 427b58 79740e 8f3f71 8f3f71 79740e 076678 b57614 9d0006 282828 076678 076678 b57614 79740e 9d0006
+zenburn|393939 dedede 87ae86 fed6af ececec d68686 87d6d5 d6d6ae fffd87 dedede d6d6d6 fffb9d dedede dedede d6d7af fed6af dedede dedede

@@ -1,0 +1,48 @@
+/// Finds what changed when a deck is read again, to show the presenter that slide.
+namespace bloodpoint.core
+
+/// Whether two steps show the same content. How it looks doesn't matter.
+priv fn same_content(a: Op, b: Op) -> bool {
+    match (a, b) {
+        (.Text { line: x, .. }, .Text { line: y, .. }) => x == y,
+        (.Code { dim: x, lit: m, .. }, .Code { dim: y, lit: n, .. }) => {
+            m == n && x.prefix.text == y.prefix.text && x.line.pieces.map { p => p.text.clone() } == y.line.pieces.map { p => p.text.clone() }
+        }
+        (.Columns(x, _, _), .Columns(y, _, _)) => x == y,
+        (.Colors { .. }, .Colors { .. }) | (.Area { .. }, .Area { .. }) => true,
+        (x, y) => x == y,
+    }
+}
+
+priv fn Chunk.same(a: Chunk, b: Chunk) -> bool {
+    if a.ops.len() != b.ops.len() { return false }
+    for i in 0..a.ops.len() { if !same_content(a.ops[i], b.ops[i]) { return false } }
+    true
+}
+
+/// The first place where `new` is different, or `None` when all the content is the same.
+pub fn Talk.first_change(old: Talk, new: Talk) -> Option<At> {
+    for i in 0..std.num.min(old.slides.len(), new.slides.len()) {
+        let a: view Slide = old.slides[i]
+        let b: view Slide = new.slides[i]
+        let shared = std.num.min(a.chunks.len(), b.chunks.len())
+        for j in 0..shared { if !a.chunks[j].same(b.chunks[j]) { return .Some(At { slide: i, step: b.first_step(j) }) } }
+        if a.chunks.len() < b.chunks.len() { return .Some(At { slide: i, step: b.first_step(a.chunks.len()) }) }
+        if a.chunks.len() > b.chunks.len() { return .Some(At { slide: i, step: b.first_step(b.chunks.len() - 1) }) }
+    }
+    if new.slides.len() > old.slides.len() { return .Some(At { slide: old.slides.len() }) }
+    if new.slides.len() < old.slides.len() {
+        let slide = new.slides.len() - 1
+        return .Some(At { slide, step: new.slides[slide].steps() - 1 })
+    }
+    .None
+}
+
+/// The first slide with content below the screen, and how many rows that is.
+pub fn Talk.overflows(t: Talk, screen: Screen) -> Option<(u64, u64)> {
+    for i in 0..t.slides.len() {
+        let frame = t.draw(At { slide: i, step: t.slides[i].steps() - 1 }, screen, [], []) catch { TooSmall { .. } => return .Some((i, 1)) }
+        if frame.overflow > 0 { return .Some((i, frame.overflow)) }
+    }
+    .None
+}

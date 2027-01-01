@@ -1,0 +1,33 @@
+namespace bloodpoint.web
+
+layer Files.None: bloodpoint.core.Files {
+    fn read(path: str) -> Vec<u8> fails { bloodpoint.core.MissingFile } { fail bloodpoint.core.MissingFile { path: path.clone() } }
+}
+
+priv fn talk(text: str) -> bloodpoint.core.Talk fails { bloodpoint.core.DeckError } {
+    provide { Files.None } { bloodpoint.core.Talk.read("deck.md", text, bloodpoint.core.Setup {})? }
+}
+
+test "blank cells are not read out" {
+    let frame = bloodpoint.core.Frame.blank(bloodpoint.core.Size { width: 4, height: 2 })
+    frame.cells[1] = bloodpoint.core.Cell { text: "A", style: bloodpoint.core.Style {} }
+    assert accessible_text(frame) == "A"
+}
+
+test "speaker notes never leave the computer" {
+    let html = page(talk("hi\n\n<!-- speaker_note: secret plan -->\n")?, [], "x", .None).html
+    assert html.contains("hi") && !html.contains("secret")
+}
+
+test "a deck can't break out of the page" {
+    let html = page(talk("`</script><script>alert(1)</script>`\n")?, [], "</title><script>x", .None).html
+    assert !html.contains("<script>alert") && !html.contains("<script>x") && !html.contains("</script><script>a")
+}
+
+test "slides that don't fit get smaller text, and the presenter hears about the rest" {
+    assert page(talk("hi")?, [], "x", .None).html.contains("\"columns\":96,")
+    let long = page(talk("<!-- new_lines: 30 -->\n\nhi\n")?, [], "x", .None)
+    assert !long.html.contains("\"columns\":96,") && long.overflows.is_empty()
+    let endless = page(talk("<!-- new_lines: 200 -->\n\nhi\n")?, [], "x", .None)
+    assert endless.overflows.len() == 1 && endless.overflows[0].slide == 0 && endless.overflows[0].rows > 100
+}

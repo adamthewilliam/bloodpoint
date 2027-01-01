@@ -1,0 +1,74 @@
+/// The reference program's key binding tests.
+namespace bloodpoint.core
+
+/// Presses written like a binding, so `4<cr>` is a 4 and then Enter.
+priv fn presses(text: str) -> Vec<Press> fails { BadKeys } {
+    read_binding(text)?.map { step => if step is .Key(press) { press.clone() } else { Press { key: "?" } } }
+}
+
+/// What a single binding does with some presses.
+priv fn read(binding: str, pressed: str) -> Match fails { BadKeys } {
+    let keys = Keys {}
+    for name in ["next", "next_fast", "previous", "previous_fast", "first_slide", "last_slide", "execute_code", "reload",
+        "toggle_slide_index", "toggle_bindings", "toggle_layout_grid", "close_modal", "exit", "suspend", "skip_pauses", "stop_code",
+    ] { let _ = keys.set(name, []) }
+    let action = if binding.contains("<number>") { "go_to_slide" } else { "next" }
+    let _ = keys.set("go_to_slide", [])
+    let _ = keys.set(action, [binding.clone()])
+    Bindings.new(keys)?.read(presses(pressed)?)
+}
+
+priv fn refused_keys(next: [str]) -> str {
+    let keys = Keys {}
+    let _ = keys.set("go_to_slide", [])
+    let _ = keys.set("next", next)
+    let _ = Bindings.new(keys) catch { BadKeys { why } => return why }
+    "accepted"
+}
+
+test "every way to write a key" {
+    let pairs = [
+        ("<PageUp>", "<page_up>"), ("<CR>", "<enter>"), ("<cr>", "<enter>"), ("<Home>", "<home>"), ("<End>", "<end>"), ("<Left>", "<left>"),
+        ("<Esc>", "<esc>"), ("<Backspace>", "<backspace>"), ("<Tab>", "<tab>"), ("<f1>", "<f1>"), ("<f12>", "<f12>"), (".", "."), (" ", " "),
+    ]
+    for (written, key) in pairs { assert presses(written)? == [Press { key: key.clone() }] }
+    assert presses("hi")? == [Press { key: "h" }, Press { key: "i" }]
+    assert presses("<c-w>")? == [Press { key: "w", control: true }] && presses("<C-w>")? == presses("<c-w>")?
+}
+
+test "keys that don't exist are refused" {
+    for written in ["<hi>", "🚀", "<number><number>", "<C-w", "<f13>", "<f1", ""] { assert refused_keys([written.clone()]) != "accepted" }
+}
+
+test "presses match, wait for more, or mean nothing" {
+    for (binding, pressed) in [("g", "g"), ("G", "G"), ("gg", "gg"), (" g", " g"), ("<c-w>", "<c-w>"), ("<PageUp>", "<page_up>")] {
+        assert read(binding, pressed)? == .Command(.Next)
+    }
+    for (binding, pressed) in [("gg", "g"), ("<number>G", "4"), ("<number>G", "42"), (":<number><CR>", ":4")] {
+        assert read(binding, pressed)? == .Wait
+    }
+    assert read("<number>G", "4K")? == .Nothing && read("g", "<c-g>")? == .Nothing
+    assert read("<number>G", "42G")? == .Command(.GoTo(42)) && read(":<number><cr>", ":42<cr>")? == .Command(.GoTo(42))
+    assert read("<number>G", "99999999999G")? == .Nothing
+}
+
+test "bindings that start the same way are refused" {
+    for both in [["<PageUp><PageDown>", "<PageUp>"], ["<cr><cr>", "<cr><cr>"], ["<c-w>", "<c-w>a"], ["<number>", "<number>"], ["<number>Go", "<number>G"]] {
+        assert refused_keys(both).starts_with("conflicting keybindings")
+    }
+    assert refused_keys(["<number>Ga", "<number>Go"]) == "accepted"
+    assert refused_keys(["<c-a><number>", "<c-a>hi"]) == "accepted"
+}
+
+test "keys are listed the way people write them" {
+    for written in ["<number>G", "<PageUp>potato", "<Esc><number><PageUp>", "<c-e>", "<Down>"] { assert written_out(written) == written }
+    assert written_out(" ") == "' '"
+}
+
+test "keys that the reference program doesn't have give way to the presenter's own" {
+    let keys = Keys {}
+    keys.next = ["t"]
+    let bindings = Bindings.new(keys)?
+    assert bindings.read([Press { key: "t" }]) == .Command(.Next)
+    assert bindings.read([Press { key: "r" }]) == .Command(.ResetTimer)
+}

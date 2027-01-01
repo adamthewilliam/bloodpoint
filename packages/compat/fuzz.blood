@@ -1,0 +1,51 @@
+/// Opens and draws many random decks. It only has to not crash.
+///
+///     fuzz FIRST_SEED COUNT
+namespace bloodpoint.compat.fuzz
+
+priv layer Files.None: bloodpoint.core.Files {
+    fn read(path: str) -> Vec<u8> fails { bloodpoint.core.MissingFile } { fail bloodpoint.core.MissingFile { path: path.clone() } }
+}
+
+@derive(Copy)
+priv struct Counts { drawn: u64 = 0, refused: u64 = 0, too_small: u64 = 0 }
+
+priv fn check(seed: u64, setup: bloodpoint.core.Setup, mut counts: Counts) {
+    let deck = bloodpoint.compat.random_deck(seed, seed % 2 == 0)
+    let talk = provide { Files.None } { bloodpoint.core.Talk.read("deck.md", deck, setup)? } catch {
+        bloodpoint.core.DeckError { .. } => {
+            counts.refused += 1
+            return
+        }
+    }
+    let size = bloodpoint.core.Size { width: 1 + seed % 97, height: 1 + seed % 31 }
+    let at = Option.Some(bloodpoint.core.At {})
+    while at is .Some(place) {
+        let _ = talk.draw(place, bloodpoint.core.Screen.new(size), [], []) catch { bloodpoint.core.TooSmall { .. } => {
+            counts.too_small += 1
+            break
+        } }
+        counts.drawn += 1
+        at = talk.next(place)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, bloodpoint.core.BadYaml } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: fuzz FIRST_SEED COUNT")
+        return 2
+    }
+    let first = std.num.parse_u64(args[0])?
+    let count = std.num.parse_u64(args[1])?
+    let theme = bloodpoint.core.Tree.parse(bloodpoint.core.builtin_theme("dark") ?? "")?
+    let setup = bloodpoint.core.Setup { theme }
+    let counts = Counts {}
+    for i in 0..count {
+        // The last line before a crash says where to look.
+        if i % 1000 == 0 { std.sys.Stdio.write_out("\rseed ${first + i}")? }
+        check(first + i, setup, mut counts)
+    }
+    std.sys.Stdio.write_out("\r${count} decks: ${counts.drawn} screens drawn, ${counts.refused} decks refused, ${counts.too_small} didn't fit\n")?
+    0
+}

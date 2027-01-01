@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Writes every deck as a PDF, and reads it with two other programs: is the file correct, and are the
+# pages, the text and the links those of the deck? Then compares pictures of the pages with the browser.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+command -v uv >/dev/null || { echo "SKIPPED: there is no uv"; exit 0; }
+[ -f build/browser/names.js ] || { echo "SKIPPED: compat/browser/check has to run first"; exit 0; }
+for name in google-chrome chromium chrome "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"; do
+  if command -v "$name" >/dev/null; then chrome=$name; break; fi
+done
+CHROME=${chrome:-} uv run -q --with pikepdf --with pypdfium2 --with pillow --with numpy python3 compat/browser/pdf.py

@@ -1,0 +1,177 @@
+namespace bloodpoint.core
+
+priv fn t(text: str) -> RawText { RawText.plain(text) }
+priv fn bold(text: str) -> RawText { RawText { text: text.clone(), style: RawStyle { bold: true } } }
+priv fn italics(text: str) -> RawText { RawText { text: text.clone(), style: RawStyle { italics: true } } }
+priv fn url(text: str) -> RawText { RawText { text: text.clone(), style: RawStyle { italics: true, underlined: true } } }
+priv fn raised(text: str) -> RawText { RawText { text: text.clone(), style: RawStyle { superscript: true } } }
+
+priv fn elements(text: str) -> Vec<Element> fails { DeckError } {
+    read_markdown(text)?.map { p => p.element.clone() }
+}
+
+priv fn refused(text: str) -> str {
+    let _ = read_markdown(text) catch { DeckError { line, why, .. } => return "${line}: ${why}" }
+    "accepted"
+}
+
+priv fn inline(text: str) -> Vec<RawText> { read_line(text) ?? [RawText.plain("<not a line>")] }
+
+test "paragraphs keep hard breaks and join soft ones" {
+    assert elements("some **bold text**, _italics_, *italics*, **nested _italics_**, ~strikethrough~\n")? == [.Paragraph([[
+        t("some "), bold("bold text"), t(", "), italics("italics"), t(", "), italics("italics"), t(", "), bold("nested "),
+        RawText { text: "italics", style: RawStyle { bold: true, italics: true } }, t(", "),
+        RawText { text: "strikethrough", style: RawStyle { strikethrough: true } },
+    ]])]
+    assert elements("some text\nwith line breaks  \na hard break\n")? == [
+        .Paragraph([[t("some text"), t(" "), t("with line breaks")], [t("a hard break")]]),
+    ]
+}
+
+test "links show their address" {
+    assert inline("my [website](https://example.com)") == [t("my "), bold("website"), t(" ("), url("https://example.com"), t(")")]
+    assert inline("[a](b \"c\")") == [bold("a"), t(" ("), url("b"), t(" \""), italics("c"), t("\""), t(")")]
+    assert inline("[](https://example.com)") == [url("https://example.com")]
+    assert inline("<https://a.b>") == [bold("https://a.b"), t(" ("), url("https://a.b"), t(")")]
+    assert inline("<a@b.co>") == [bold("a@b.co"), t(" ("), url("mailto:a@b.co"), t(")")]
+    assert inline("https://a.b/c and www.x.y") == [t("https://a.b/c and www.x.y")]
+    assert inline("[[name|https://a.b]]") == [url("https://a.b")]
+}
+
+test "superscript, escapes and entities" {
+    assert inline("x^2^ y") == [t("x"), raised("2"), t(" y")]
+    assert inline("\\^no\\^ \\[[no]] &amp; `\\^`") == [t("^no^ [[no]] & "), RawText { text: "\\^", style: RawStyle { code: true } }]
+    assert inline("2 ^ 3 ^ 4") == [t("2 ^ 3 ^ 4")]
+}
+
+test "html colors and classes" {
+    let red = RawStyle { fg: .Some(.Fixed(.Red)) }
+    assert inline("a <span style=\"color: red\">b</span> c") == [t("a "), RawText { text: "b", style: red }, t(" c")]
+    assert inline("<span style=\"color: #ff0000; background-color: palette:x\">b</span>") == [RawText {
+        text: "b", style: RawStyle { fg: .Some(.Fixed(.Rgb { r: 255, g: 0, b: 0 })), bg: .Some(.Palette("x")) },
+    }]
+    assert inline("<span class=\"loud\">**b**</span>") == [RawText {
+        text: "b", style: RawStyle { fg: .Some(.ForegroundClass("loud")), bg: .Some(.BackgroundClass("loud")), bold: true },
+    }]
+    assert inline("<sup>2</sup>") == [raised("2")]
+    assert refused("<span style=\"color: ff0000\">x</span>") == "1: invalid HTML: invalid color: ff0000"
+    assert refused("a\n\n</span>x") == "3: HTML tag closed without being opened"
+    assert refused("a </span>x") == "1: HTML tag closed without being opened"
+    assert refused("a <div>x") == "1: invalid HTML: HTML can only contain span and sup tags"
+    assert refused("a <!-- b -->") == "1: invalid HTML: no html tags found"
+}
+
+test "titles and headings" {
+    assert elements("Title\n===\n\n# one\n### _three_\n")? == [
+        .Title([[t("Title")]]), .Heading { level: 1, text: [t("one")] }, .Heading { level: 3, text: [italics("three")] },
+    ]
+    assert elements("One  \ntwo\n===\n")? == [.Title([[t("One")], [t("two")]])]
+}
+
+test "lists nest, number and keep task boxes" {
+    assert elements("* One\n    * Sub1\n    * Sub2\n* Two\n\n1. Foo\n2. Bar\n")? == [
+        .List([
+            ListItem { depth: 0, marker: .Bullet, text: [t("One")] },
+            ListItem { depth: 1, marker: .Bullet, text: [t("Sub1")] },
+            ListItem { depth: 1, marker: .Bullet, text: [t("Sub2")] },
+            ListItem { depth: 0, marker: .Bullet, text: [t("Two")] },
+        ]),
+        .List([
+            ListItem { depth: 0, marker: .Period(1), text: [t("Foo")] }, ListItem { depth: 0, marker: .Period(2), text: [t("Bar")] },
+        ]),
+    ]
+    // The reference program shows the numbers as they were written.
+    assert elements("3) a\n3) b\n")? == [.List([
+        ListItem { depth: 0, marker: .Paren(3), text: [t("a")] }, ListItem { depth: 0, marker: .Paren(3), text: [t("b")] },
+    ])]
+    assert elements("  - [X] a\n")? == [.List([ListItem { depth: 1, marker: .Bullet, text: [t("[X] "), t("a")] }])]
+    assert refused("* a\n\n  ```\n  b\n  ```\n") == "3: unsupported structure in list: code block"
+}
+
+test "code keeps its text and info" {
+    assert elements("```rust +exec {1,2}\nlet q = 42;\n\n  x\n```\n")? == [
+        .Code { info: "rust +exec {1,2}", code: "let q = 42;\n\n  x\n" },
+    ]
+    assert refused("a\n\n    indented\n") == "3: only fenced code blocks are supported"
+}
+
+test "tables" {
+    let table = elements("| Name | Taste |\n| ---- | :---: |\n| Potato | **Great** |\n| Carrot |\n")?
+    assert table == [.Table(Table {
+        header: [[t("Name")], [t("Taste")]],
+        align: [.Left, .Center],
+        rows: [[[t("Potato")], [bold("Great")]], [[t("Carrot")], []]],
+    })]
+}
+
+test "quotes and alerts" {
+    assert elements("> foo **is not** bar\n> second\n\n")? == [.Quote([[t("foo "), bold("is not"), t(" bar")], [t("second")]])]
+    assert elements("> a\n>\n> b\n>\n> * c\n> * d\n")? == [
+        .Quote([[t("a")], [t("")], [t("b")], [t("")], [t("* "), t("c")], [t("* "), t("d")]]),
+    ]
+    assert elements(">>>\na\n\nb\n>>>\n")? == [.Quote([[t("a")], [t("")], [t("b")]])]
+    assert elements("> [!NOTE]\n> hi _there_\n")? == [
+        .Alert { kind: .Note, title: .None, lines: [[t("hi "), italics("there")]] },
+    ]
+    assert elements("> [!caution] My title\n")? == [.Alert { kind: .Caution, title: .Some("My title"), lines: [] }]
+}
+
+test "comments, rules, images and front matter" {
+    assert elements("---\ntitle: a\n---\n\n<!-- foo -->\n\n---\n\nhi ![alt](a.png) there\n")? == [
+        .FrontMatter("title: a\n"), .Comment(" foo "), .Rule, .Paragraph([[t("hi ")]]),
+        .Image { path: "a.png", title: "alt" }, .Paragraph([[t(" there")]]),
+    ]
+    assert elements("<!--\nfoo\nbar\n-->\n")? == [.Comment("\nfoo\nbar\n")]
+    assert refused("![](https://a.b/c.png)") == "1: external URLs are not supported in image tags"
+    assert elements("---\nnot closed\n")?.len() == 2
+}
+
+test "footnotes" {
+    assert elements("hi[^a] [^b]\n\n[^a]: some *note*\n")? == [
+        .Paragraph([[t("hi"), raised("a"), t(" [^b]")]]), .Footnote([raised("a"), t("some "), italics("note")]),
+    ]
+}
+
+test "positions count from the top of the file" {
+    let found = read_markdown("---\na: 1\n---\n\nhi\n\n[^x]: y\n\n<!-- c -->\n")?
+    assert found.map { p => p.at.line } == [1, 5, 7, 9]
+}
+
+test "windows line endings read the same" {
+    let text = "---\ntitle: a\n---\n\nHi\n===\n\n* a\n* b\n\n```sh\nls\n```\n"
+    assert elements(text.replace("\n", "\r\n"))? == elements(text)?
+}
+
+test "no input crashes or is dropped silently" (seed: u64, mut random: std.Tape) {
+    let parts = [
+        "\n", "\n\n", " ", "    ", "a", "é", "你", "*", "**", "_", "`", "```", "~~~", "~", ">", "> ", ">>>", "- ", "1. ", "2) ", "#", "# ",
+        "===", "---", "|", "| a | b |\n| - | - |\n", "[", "]", "(", ")", "[^1]", "[^1]: ", "[[", "]]", "^", "<", "<!--", "-->", "<span",
+        "</span>", "style=\"", "\"", "![", "\\", "&amp;", "&#0;", "http://a", "\t", "\r", "[!note]", "\u{0}", "\u{e000}", "\u{200d}",
+    ]
+    let text = ""
+    for _ in 0..random.pick(40) { text.push(parts[random.pick(parts.len())]) }
+    let lines = text.split("\n").len()
+    let found = read_markdown(text) catch { DeckError { line, column, why, .. } => {
+        assert line >= 1 && line <= lines && column >= 1 && !why.is_empty()
+        return
+    } }
+    for p in found { assert p.at.line >= 1 && p.at.line <= lines }
+}
+
+test "bare addresses are plain text, and markup in them still works" {
+    assert elements("http://a.b)\\* www.a.b/c*d* e@f.g")? == [.Paragraph([[t("http://a.b)* www.a.b/c"), italics("d"), t(" e@f.g")]])]
+    assert elements("`http://a.b` [x](http://a.b)")?.len() == 1
+}
+
+test "bugs found by comparing random decks" {
+    // The end of the file isn't one more line of code.
+    assert elements("```\na\n")? == [.Code { info: "", code: "a\n" }]
+    // Nothing between two lines of dashes isn't front matter.
+    assert elements("---\n---\n\na\n")? == [.Rule, .Rule, .Paragraph([[t("a")]])]
+    // A `^` has to touch what it raises, and `[^1]` isn't one.
+    assert elements("a ^ b ^ c")? == [.Paragraph([[t("a ^ b ^ c")]])]
+    assert elements("^[^1]*")? == [.Paragraph([[t("^"), t("[^1]*")]])]
+    assert elements("^^a^^")? == [.Paragraph([[raised("a")]])]
+    let .Paragraph(lines) = elements("^a **b**^")?[0] else { std.test.fail_msg("not a paragraph"); return }
+    assert !(lines[0].any { p => !p.style.superscript })
+}

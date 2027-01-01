@@ -1,0 +1,171 @@
+/// Turns dashed lines into short lines, because the SVG package draws every line whole.
+namespace bloodpoint.diagram
+
+/// A drawing with more dashes than this gets whole lines.
+priv const MOST_DASHES: u64 = 20_000
+
+priv fn number(attributes: [(str, str)], wanted: str, usual: f64) -> f64 {
+    for (key, value) in attributes { if key == wanted { return length(value.trim(), 16.0) ?? usual } }
+    usual
+}
+
+/// The line around a shape, or `None` for what isn't a shape.
+priv fn outline_of(name: str, attributes: [(str, str)]) -> Option<svg.PathBuf> {
+    let path = svg.path_buf_new(16)
+    match name {
+        "path" | "polyline" | "polygon" => {
+            let key = if name == "path" { "d" } else { "points" }
+            for (k, value) in attributes {
+                if k != key { continue }
+                let data = std.bytes.of_str(value)
+                let all = svg.Span { start: 0, end: value.len() }
+                if name == "path" { svg.parse_path_d(data, all, mut path) } else { svg.build_points_path(data, all, name == "polygon", mut path) }
+            }
+        }
+        "line" => {
+            path.move_to(number(attributes, "x1", 0.0), number(attributes, "y1", 0.0))
+            path.line_to(number(attributes, "x2", 0.0), number(attributes, "y2", 0.0))
+        }
+        "rect" => {
+            let rx = number(attributes, "rx", number(attributes, "ry", 0.0))
+            svg.build_rect_path(mut path, number(attributes, "x", 0.0), number(attributes, "y", 0.0), number(attributes, "width", 0.0), number(attributes, "height", 0.0), rx, number(attributes, "ry", rx))
+        }
+        "circle" => svg.build_ellipse_path(mut path, number(attributes, "cx", 0.0), number(attributes, "cy", 0.0), number(attributes, "r", 0.0), number(attributes, "r", 0.0)),
+        "ellipse" => svg.build_ellipse_path(mut path, number(attributes, "cx", 0.0), number(attributes, "cy", 0.0), number(attributes, "rx", 0.0), number(attributes, "ry", 0.0)),
+        _ => return .None,
+    }
+    .Some(path)
+}
+
+priv struct Dasher {
+    out: str
+    pattern: Vec<f64>
+    /// Which part of the pattern we are in, and how much of it is left.
+    index: u64
+    left: f64
+    first_index: u64
+    first_left: f64
+    x: f64
+    y: f64
+    /// Where the current dash is drawn from, if it still has to be written.
+    pen_down: bool
+    count: u64
+}
+
+priv fn Dasher.jump(mut d: Dasher, x: f64, y: f64) {
+    d.index = d.first_index
+    d.left = d.first_left
+    d.pen_down = false
+    d.x = x
+    d.y = y
+}
+
+priv fn Dasher.go(mut d: Dasher, x: f64, y: f64) {
+    let (dx, dy) = (x - d.x, y - d.y)
+    let far = std.f64.sqrt(dx * dx + dy * dy)
+    if !(far > 0.0) || !std.f64.is_finite(far) { return }
+    let done = 0.0
+    let (x0, y0) = (d.x, d.y)
+    while done < far && d.count < MOST_DASHES {
+        let on = d.index % 2 == 0
+        if on && !d.pen_down { d.out.push("M${bloodpoint.font.number(x0 + dx * done / far)} ${bloodpoint.font.number(y0 + dy * done / far)}") }
+        d.pen_down = on
+        let step = std.num.min(d.left, far - done)
+        done += step
+        d.left -= step
+        if on { d.out.push("L${bloodpoint.font.number(x0 + dx * done / far)} ${bloodpoint.font.number(y0 + dy * done / far)}") }
+        if d.left <= 0.000001 {
+            d.index = (d.index + 1) % d.pattern.len()
+            d.left = d.pattern[d.index]
+            d.pen_down = false
+            d.count += 1
+        }
+    }
+    d.x = x
+    d.y = y
+}
+
+/// The `d` of a path with only the dashes, or `None` when the line is whole.
+priv fn dashed(path: svg.PathBuf, pattern: str, offset: f64) -> Option<str> {
+    let parts: Vec<f64> = []
+    let total = 0.0
+    for word in pattern.replace(",", " ").split(" ") {
+        if word.is_empty() { continue }
+        let n = length(word, 16.0) ?? 0.0
+        if n < 0.0 || !std.f64.is_finite(n) { return .None }
+        parts.push(n)
+        total += n
+    }
+    if !(total > 0.01) { return .None }
+    if parts.len() % 2 == 1 { parts.append_cloned(parts.clone()) }
+    let d = Dasher { out: "", pattern: parts.clone(), index: 0, left: parts[0], first_index: 0, first_left: parts[0], x: 0.0, y: 0.0, pen_down: false, count: 0 }
+    // The pattern can start in the middle.
+    let skip = if offset > 0.0 && offset < 100_000.0 { offset } else { 0.0 }
+    for _ in 0..MOST_DASHES {
+        if skip < d.left { break }
+        skip -= d.left
+        d.index = (d.index + 1) % parts.len()
+        d.left = parts[d.index]
+    }
+    d.first_index = d.index
+    d.first_left = std.num.max(d.left - skip, 0.0)
+    let (start_x, start_y) = (0.0f64, 0.0f64)
+    d.jump(0.0, 0.0)
+    for command in path.cmds {
+        let (x0, y0) = (d.x, d.y)
+        match command {
+            .Move { x, y } => {
+                start_x = x
+                start_y = y
+                d.jump(x, y)
+            }
+            .Line { x, y } => d.go(x, y),
+            .Close => d.go(start_x, start_y),
+            .Quad { cx, cy, x, y } => {
+                for i in 1..CURVE_STEPS + 1 {
+                    let t = i.to_f64() / CURVE_STEPS.to_f64()
+                    let u = 1.0 - t
+                    d.go(u * u * x0 + 2.0 * u * t * cx + t * t * x, u * u * y0 + 2.0 * u * t * cy + t * t * y)
+                }
+            }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                for i in 1..CURVE_STEPS + 1 {
+                    let t = i.to_f64() / CURVE_STEPS.to_f64()
+                    let u = 1.0 - t
+                    let (a, b, c, e) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+                    d.go(a * x0 + b * c1x + c * c2x + e * x, a * y0 + b * c1y + c * c2y + e * y)
+                }
+            }
+        }
+        if d.count >= MOST_DASHES { return .None }
+    }
+    .Some(d.out)
+}
+
+priv const CURVE_STEPS: u64 = 24
+
+/// What to write instead of a dashed shape: its inside, and then the dashes around it.
+priv fn dashed_shape(name: str, attributes: [(str, str)], pattern: str, offset: f64) -> Option<str> {
+    let .Some(path) = outline_of(name, attributes) else { return .None }
+    let .Some(d) = dashed(path, pattern, offset) else { return .None }
+    let style = ""
+    let looks = ""
+    let shape = ""
+    for (key, value) in attributes {
+        if key == "style" {
+            style = "${value};"
+            continue
+        }
+        let geometry = ["d", "points", "x", "y", "x1", "y1", "x2", "y2", "width", "height", "rx", "ry", "cx", "cy", "r"].any { known => known == key }
+        let text = " ${key}=\"${attribute(value)}\""
+        // Two elements can't have the same name.
+        if geometry || key == "id" { shape.push(text) } else { looks.push(text) }
+    }
+    .Some("<${name}${shape}${looks} style=\"${attribute(style)}stroke:none\"/><path d=\"${d}\"${looks} style=\"${attribute(style)}fill:none\"/>")
+}
+
+priv fn attribute(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    xml.escape_attr(mut out, value)
+    std.text.from_utf8_lossy(out.view_of())
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "bloodpoint.pdf"
+    caps: []
+    deps: [
+        Dep { name: "bloodpoint.core" }
+        Dep { name: "bloodpoint.font" }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "text.font", source: .Blood }
+    ]
+}

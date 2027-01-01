@@ -1,0 +1,106 @@
+/// Draws diagrams and SVG files as pictures, with nothing else installed.
+namespace bloodpoint.diagram
+
+/// Why there is no picture. `line` counts from 1 in the diagram.
+pub struct CantDraw { why: str, line: u64 }
+
+/// `width` and `height` are how large it wants to be on the screen.
+/// `shapes` is the same drawing as SVG without text, for `redraw`.
+pub struct Picture { png: Vec<u8>, width: u64, height: u64, shapes: str }
+
+/// Pictures have this many times more pixels than their size, so that they stay sharp.
+priv const SHARPNESS: u64 = 2
+
+/// No picture is larger than this, whatever a file asks for.
+priv const LARGEST: u64 = 4096
+
+/// The colors of the talk, as 0xRRGGBB.
+@derive(Copy, Eq, Show)
+pub struct Ink { text: u32, line: u32, fill: u32, border: u32, background: u32 }
+
+pub fn svg_picture(bytes: [u8]) -> Picture fails { CantDraw } {
+    let text = std.text.from_utf8_lossy(bytes)
+    draw(text, 1)?
+}
+
+/// Whether a file is an SVG rather than another kind of image.
+pub fn is_svg(bytes: [u8]) -> bool {
+    let start = std.text.from_utf8_lossy(bytes[0..std.num.min(bytes.len(), 1024)])
+    start.contains("<svg") || start.trim_start().starts_with("<?xml")
+}
+
+priv fn draw(written: str, scale: u64) -> Picture fails { CantDraw } {
+    let (shapes, missing) = with_shapes(written, bloodpoint.font.Pen.new()) catch { e => fail CantDraw { why: "it isn't correct SVG: ${xml_problem(e)}", line: 1 } }
+    if !missing.is_empty() {
+        let first = missing[0..std.text.next_grapheme(missing, 0)]
+        fail CantDraw { why: "the built-in font doesn't have the letter '${first}'", line: 1 }
+    }
+    let (width, height, surface) = try {
+        let size = svg.probe_svg_viewport(std.bytes.of_str(shapes), 0, 0)?
+        let most = std.num.max(size.width, size.height)
+        // Enormous drawings are only as sharp as a screen can show.
+        let sharp = std.num.max(std.num.min(SHARPNESS, LARGEST / std.num.max(most, 1)), 1)
+        (size.width * scale, size.height * scale, svg.render(std.bytes.of_str(shapes), size.width * sharp, size.height * sharp)?)
+    } catch { e => fail CantDraw { why: svg.error_message(e), line: 1 } }
+    let pixels = image.Image { w: surface.width.to_u32(), h: surface.height.to_u32(), pixels: surface.pixels }
+    let png = image.png_encode(pixels) catch { e => fail CantDraw { why: "${e}", line: 1 } }
+    Picture { png, width, height, shapes }
+}
+
+/// Draws the shapes of a picture again with other pixels.
+pub fn redraw(shapes: str, width: u64, height: u64) -> image.Image fails { CantDraw } {
+    if width > LARGEST || height > LARGEST { fail CantDraw { why: "it is too large", line: 1 } }
+    let surface = svg.render(std.bytes.of_str(shapes), width, height) catch { e => fail CantDraw { why: svg.error_message(e), line: 1 } }
+    image.Image { w: surface.width.to_u32(), h: surface.height.to_u32(), pixels: surface.pixels }
+}
+
+priv fn xml_problem(e: xml.Error) -> str {
+    match e {
+        .Malformed { at, .. } => "there is a mistake at byte ${at}",
+        .Truncated { .. } => "it ends too early",
+        _ => "it is too large",
+    }
+}
+
+// --- Mermaid ------------------------------------------------------------------------------------
+
+priv fn color_of(rgb: u32) -> color.Rgba { color.from_rgba_u32(rgb * 256 + 255) }
+
+/// The diagram with everything in its place, which also has every word it shows.
+pub fn mermaid_scene(source: str, ink: Ink) -> (mermaid.Scene, mermaid.Style) fails { CantDraw } {
+    let style = mermaid.Style {
+        text: color_of(ink.text),
+        muted: color_of(ink.text),
+        surface: color.from_rgba_u32(0),
+        surface_border: color.from_rgba_u32(0),
+        node_fill: color_of(ink.fill),
+        node_border: color_of(ink.border),
+        line: color_of(ink.line),
+        cluster_fill: color.from_rgba_u32(ink.text * 256 + 14),
+        cluster_border: color_of(ink.line),
+        label_bg: color_of(ink.background),
+        font_pt: 14.0,
+        edge_font_pt: 13.0,
+        title_font_pt: 16.0,
+        // Slides are wide, and the writer chose the direction.
+        max_width: 0.0,
+        auto_turn: false,
+    }
+    let scene = try { mermaid.layout(mermaid.parse(source)?, style)? } catch { e => {
+        let line = e.line().to_u64()
+        fail match e {
+            .Empty => CantDraw { why: "the diagram is empty", line },
+            .UnsupportedDiagram { header, .. } => CantDraw {
+                why: "'${header}' diagrams can't be drawn yet. These can: flowchart, sequenceDiagram, stateDiagram, classDiagram and pie", line,
+            },
+            .Syntax { message, .. } => CantDraw { why: message, line },
+            .LimitExceeded { limit, .. } => CantDraw { why: "the diagram has more than ${limit} parts", line },
+        }
+    } }
+    (scene, style)
+}
+
+pub fn mermaid_picture(source: str, ink: Ink) -> Picture fails { CantDraw } {
+    let (scene, style) = mermaid_scene(source, ink)?
+    draw(mermaid.to_svg(scene, style), SHARPNESS)?
+}

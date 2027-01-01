@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Measures how long Bloodpoint takes to react, in a real pseudo-terminal, with a 100-slide deck.
+
+Usage: tools/speed [PROGRAM]      The default is build/bloodpoint. The reference program works too.
+"""
+import fcntl, os, pty, select, statistics, struct, sys, termios, time
+
+program = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "build/bloodpoint")
+deck = os.path.abspath("build/speed.md")
+os.makedirs("build", exist_ok=True)
+
+
+def write(mark):
+    slides = [
+        f"Slide {i}{mark}\n===\n\nSome text about **slide {i}**, long enough to be wrapped at least once on a normal screen.\n\n"
+        "* one\n* two\n  * three\n\n```rust\nfn main() {\n    println!(\"hello\");\n}\n```\n\n| a | b |\n| - | - |\n| c | d |\n"
+        for i in range(1, 101)
+    ]
+    with open(deck, "w") as f:
+        f.write("\n<!-- end_slide -->\n\n".join(slides))
+
+
+class Program:
+    def __init__(self):
+        self.start = time.perf_counter()
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.environ.update(TERM="xterm-kitty", COLORTERM="truecolor", XDG_CONFIG_HOME="/var/empty")
+            os.execv(program, [program, deck])
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 1200, 800))
+        self.seen = b""
+
+    def until(self, text, start):
+        """Milliseconds until the screen has been told to show some text."""
+        self.seen = b""
+        while time.perf_counter() - start < 10:
+            if select.select([self.fd], [], [], 0.01)[0]:
+                self.seen += os.read(self.fd, 65536)
+                if b"\x1b[c" in self.seen:  # answer like a terminal
+                    os.write(self.fd, b"\x1b[?62;c")
+                    self.seen = self.seen.replace(b"\x1b[c", b"")
+                if text in self.seen:
+                    return (time.perf_counter() - start) * 1000
+        sys.exit(f"never showed {text}")
+
+    def close(self):
+        os.write(self.fd, b"q")
+        os.waitpid(self.pid, 0)
+
+
+write("")
+opened, changed, reloaded = [], [], []
+for _ in range(10):
+    p = Program()
+    opened.append(p.until(b"println", p.start))
+    p.close()
+p = Program()
+p.until(b"println", p.start)
+time.sleep(0.3)
+for i in range(2, 60):
+    start = time.perf_counter()
+    os.write(p.fd, b"l")
+    p.until(str(i)[-1].encode(), start)
+    changed.append((time.perf_counter() - start) * 1000)
+    time.sleep(0.02)
+    while select.select([p.fd], [], [], 0)[0]:
+        os.read(p.fd, 65536)
+for i in range(5):
+    write(chr(ord("A") + i))
+    start = time.perf_counter()
+    p.until(chr(ord("A") + i).encode(), start)
+    reloaded.append((time.perf_counter() - start) * 1000)
+    time.sleep(0.3)
+p.close()
+print(f"open the deck      {statistics.median(opened):6.1f} ms  (limit 100)")
+print(f"change slides      {statistics.median(changed):6.1f} ms  (limit 16)")
+print(f"reload after save  {statistics.median(reloaded):6.1f} ms  (limit 100, plus up to 200 to notice)")

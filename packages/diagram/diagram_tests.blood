@@ -1,0 +1,110 @@
+namespace bloodpoint.diagram
+
+priv const INK: Ink = Ink { text: 0xdddddd, line: 0x999999, fill: 0x331111, border: 0xcc3344, background: 0x110608 }
+
+/// One of each kind, with every word that has to be on the picture.
+priv const KNOWN: [(str, str, str); 5] = [
+    ("flowchart", "flowchart LR\n    A[Write Markdown] --> B{Looks good?}\n    B -->|yes| C[(Talk)]\n    B -->|no| A\n    subgraph Show\n    C --> D([Terminal]) & E((Browser))\n    end\n",
+        "Write Markdown,Looks good?,yes,no,Talk,Show,Terminal,Browser"),
+    ("sequence", "sequenceDiagram\n    actor Mark\n    Mark --> Bob: Hello!\n    Bob ->> Mark: Oh, hi mark!\n    Note over Mark,Bob: Friends\n    loop every day\n    Mark-)Bob: Wave\n    end\n",
+        "Mark,Bob,Hello!,Oh\\, hi mark!,Friends,every day,Wave"),
+    ("state", "stateDiagram-v2\n    [*] --> Idle\n    Idle --> Running: start\n    Running --> Idle: stop\n    Running --> [*]\n", "Idle,Running,start,stop"),
+    ("class", "classDiagram\n    Animal <|-- Duck\n    Animal : +int age\n    Duck : +swim()\n", "Animal,Duck,+int age,+swim()"),
+    ("pie", "pie title Pets\n    \"Dogs\" : 386\n    \"Cats\" : 85\n", "Pets,Dogs,Cats,82%,18%"),
+]
+
+test "every word of a diagram is on the picture" {
+    for (name, source, words) in KNOWN {
+        let (scene, style) = mermaid_scene(source, INK)?
+        let found = std.text.join(scene.labels.map { l => l.text.clone() }, "\n")
+        for word in words.replace("\\,", "\u{1}").split(",") {
+            if !found.contains(word.replace("\u{1}", ",")) { std.test.fail_msg("${name} has no '${word}' in:\n${found}") }
+        }
+        // The words also become shapes that the built-in font has.
+        let written = mermaid.to_svg(scene, style)
+        let (shapes, missing) = with_shapes(written, bloodpoint.font.Pen.new())?
+        assert missing.is_empty() && !shapes.contains("<text") && shapes.split("<path d=\"M").len() > scene.labels.len()
+    }
+}
+
+test "other diagrams are refused with what does work" {
+    for kind in ["gantt", "erDiagram", "journey", "gitGraph", "mindmap", "timeline"] {
+        let why = ""
+        let _ = mermaid_picture("${kind}\n    a : b\n", INK) catch { CantDraw { why: w, .. } => {
+            why = w
+            Picture { png: [], width: 0, height: 0, shapes: "" }
+        } }
+        assert why.contains(kind) && why.contains("flowchart")
+    }
+}
+
+test "a mistake is on its own line" {
+    let line: u64 = 0
+    let _ = mermaid_picture("flowchart LR\n    A --> B\n    B --> [\n", INK) catch { CantDraw { line: l, .. } => {
+        line = l
+        Picture { png: [], width: 0, height: 0, shapes: "" }
+    } }
+    assert line == 3
+}
+
+test "text in SVG files starts, ends and centers where it should" {
+    let pen = bloodpoint.font.Pen.new()
+    // Four letters of 6 wide.
+    let left = first_x("x=\"100\"")?
+    assert first_x("x=\"100\" text-anchor=\"end\"")? == left - 24 && first_x("x=\"100\" text-anchor=\"middle\"")? == left - 12
+    let (nested, _) = with_shapes("<svg><g font-size='20'><text x='1' y='2'>a &amp; <tspan x='1' dy='1em' fill='red'>b</tspan></text></g></svg>", pen)?
+    assert nested.contains("<g fill=\"red\"><path") && !nested.contains("tspan")
+    let (kept, _) = with_shapes("<svg><style>.a{fill:red}</style><rect class=\"a\"/></svg>", pen)?
+    assert kept == "<svg><style>.a{fill:red}</style><rect class=\"a\"/></svg>"
+}
+
+priv fn first_x(attributes: str) -> i64 fails { xml.Error } {
+    let (shapes, _) = with_shapes("<svg><text ${attributes} font-size=\"10\">HHHH</text></svg>", bloodpoint.font.Pen.new())?
+    let start = shapes.split(" d=\"M")[1].split(" ")[0].split(".")[0].clone()
+    std.text.parse_i64(start) ?? 0
+}
+
+test "random diagrams never crash or hang" (seed: u64, mut random: std.Tape) {
+    let (_, source, _) = KNOWN[random.pick(KNOWN.len())]
+    let lines = source.lines().map { l => l.clone() }
+    let pieces: [str; 16] = ["-->", "[", "]", "{", "end", "subgraph", "A", ":", "|", "\"", "((", "loop", "%%", "<|--", "direction TB", "note left of A"]
+    for _ in 0..random.pick(12) {
+        let i = random.pick(lines.len())
+        match random.pick(4) {
+            0 => lines.push(lines[i].clone()),
+            1 => { lines[i] = "${lines[i]} ${pieces[random.pick(16)]}" }
+            2 => { lines[i] = "${pieces[random.pick(16)]} ${lines[i]}" }
+            _ => { lines[i] = pieces[random.pick(16)].clone() }
+        }
+    }
+    let start = std.perf.now_ns()
+    let _ = mermaid_picture(std.text.join(lines, "\n"), INK) catch { CantDraw { why, .. } => {
+        assert !why.is_empty()
+        Picture { png: [], width: 0, height: 0, shapes: "" }
+    } }
+    assert std.perf.now_ns() - start < 5_000_000_000
+}
+
+test "strange SVG files are refused or drawn, never worse" (seed: u64, mut random: std.Tape) {
+    let pieces: [str; 14] = [
+        "<svg viewBox='0 0 50 50'>", "</svg>", "<text x='5' y='20'>", "</text>", "<tspan dy='1em'>", "</tspan>", "a & b", "&lt;", "<rect width='9' height='9'/>",
+        "<g font-size='1e9'>", "</g>", "<svg width='99999999' height='99999999'>", "<!-- -->", "<text style='font-size:-3px;:'>",
+    ]
+    let out = ""
+    for _ in 0..random.pick(14) { out.push(pieces[random.pick(14)]) }
+    let picture = svg_picture(std.bytes.of_str(out)) catch { CantDraw { .. } => Picture { png: [], width: 1, height: 1, shapes: "" } }
+    assert picture.png.len() < 80_000_000
+}
+
+test "dashed lines are drawn as dashes" {
+    let pen = bloodpoint.font.Pen.new()
+    let (line, _) = with_shapes("<svg><line x1='0' y1='0' x2='10' y2='0' stroke='red' stroke-dasharray='2 3'/></svg>", pen)?
+    assert line.contains("d=\"M0 0L2 0M5 0L7 0\"") && line.contains("stroke=\"red\"")
+    let (later, _) = with_shapes("<svg><g style='stroke-dasharray:2;stroke-dashoffset:1'><path d='M0 0 H4 V2'/></g></svg>", pen)?
+    // It goes on around the corner.
+    assert later.contains("d=\"M0 0L1 0M3 0L4 0L4 1\"")
+    let (whole, _) = with_shapes("<svg><rect width='9' height='9' stroke-dasharray='none'/></svg>", pen)?
+    assert whole.contains("<rect width='9' height='9' stroke-dasharray='none'/>")
+    let (nested, _) = with_shapes("<svg><circle r='9' stroke-dasharray='1'><title>x</title></circle><g/></svg>", pen)?
+    assert nested.contains("<g><title>x</title></g><g/>")
+}

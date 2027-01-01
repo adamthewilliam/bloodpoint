@@ -1,0 +1,23 @@
+namespace bloodpoint.core
+
+test "a code grows with its text, up to a limit" {
+    for (length, width) in [(1u64, 21u64), (14, 21), (15, 25), (42, 29), (62, 33), (84, 37), (106, 41)] {
+        let .Some(qr) = Qr.new(std.text.repeat("a", length)) else { std.test.fail_msg("no code"); return }
+        assert qr.width == width && qr.dark.len() == width * width
+    }
+    assert Qr.new(std.text.repeat("a", 107)).is_none()
+}
+
+test "error correction matches the standard" {
+    // The example in the QR code standard: "01234567" as version 1-M.
+    let data: Vec<u8> = [0x10, 0x20, 0x0c, 0x56, 0x61, 0x80, 0xec, 0x11, 0xec, 0x11, 0xec, 0x11, 0xec, 0x11, 0xec, 0x11]
+    assert blocks_of(data, 1, 16, 10)[0] == [0xa5, 0x24, 0xd4, 0xc1, 0xed, 0x36, 0xc7, 0x87, 0x2c, 0x55]
+}
+
+test "a code needs room" {
+    let .Some(qr) = Qr.new("hello") else { std.test.fail_msg("no code"); return }
+    let small = Frame.blank(Size { width: 20, height: 20 })
+    assert !small.show_qr(qr, "x")
+    let large = Frame.blank(Size { width: 27, height: 15 })
+    assert large.show_qr(qr, "x")
+}

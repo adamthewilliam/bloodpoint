@@ -1,0 +1,326 @@
+/// Runs code blocks in the background and keeps what they print.
+///
+/// Nothing here decides whether code may run. A `Run` only exists when the presenter allowed it.
+namespace bloodpoint.runner
+
+/// A run that prints more than this is stopped.
+priv const MOST_OUTPUT: u64 = 1_048_576
+
+/// A run that takes longer than this is stopped.
+priv const LONGEST_NS: u64 = 600_000_000_000
+
+/// Read at most this much at once, so that a noisy run doesn't freeze the talk.
+priv const MOST_PER_POLL: u64 = 262_144
+
+priv struct Job {
+    run: u64
+    spec: bloodpoint.core.Run
+    /// The folder the code is in while it runs.
+    folder: str
+    /// How many of its commands have been started.
+    started: u64
+    /// The command that is running: at most one of `pipe` and `terminal`, and `screen` with the latter.
+    pipe: Vec<std.sys.IoChild>
+    terminal: Vec<pty.Pty>
+    screen: Vec<vt.Terminal>
+    output: Vec<u8>
+    /// Output of a command whose output is hidden unless it fails.
+    hidden: Vec<u8>
+    since: u64
+}
+
+pub struct Runner { jobs: Vec<Job>, states: Vec<bloodpoint.core.RunState>, folder: str }
+
+/// What happened since the last poll.
+pub struct News { changed: bool = false, images: Vec<(u64, Vec<u8>)> = [] }
+
+/// Code runs in `folder`, which is where the deck is.
+pub fn Runner.new(runs: u64, folder: str) -> Runner {
+    let states: Vec<bloodpoint.core.RunState> = []
+    for _ in 0..runs { states.push(bloodpoint.core.RunState {}) }
+    Runner { jobs: [], states, folder: folder.clone() }
+}
+
+pub fn Runner.is_busy(r: Runner) -> bool { !r.jobs.is_empty() }
+
+priv fn plain(text: str) -> Vec<Vec<bloodpoint.core.Text>> {
+    text.lines().map { line => [bloodpoint.core.Text.plain(line)] }
+}
+
+/// Starts a run, unless it was started before. `size` is for runs with their own terminal.
+pub fn Runner.start(
+    mut r: Runner,
+    run: u64,
+    spec: bloodpoint.core.Run,
+    size: bloodpoint.core.Size,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
+    if r.states[run].status != .NotStarted { return }
+    if spec.kind == .Disabled {
+        r.states[run].status = .Failure
+        return
+    }
+    r.states[run].status = .Running
+    let folder = write_code(spec) catch { std.sys.IoError { path, .. } => {
+        r.states[run].status = .Failure
+        r.states[run].lines = plain("error creating temporary directory: ${path}")
+        return
+    } }
+    let job = Job {
+        run,
+        spec: spec.clone(),
+        folder,
+        started: 0,
+        pipe: [],
+        terminal: [],
+        screen: [],
+        output: [],
+        hidden: [],
+        since: std.perf.now_ns(),
+    }
+    job.next_command(r.folder, size) catch { std.sys.IoError { path, .. } => {
+        r.states[run].status = .Failure
+        r.states[run].lines = plain("error spawning process '${path}'")
+        let _ = remove(job.folder)
+        job.drop()
+        return
+    } }
+    r.jobs.push(move job)
+}
+
+/// Writes the code to its own new folder that only this user can read.
+priv fn write_code(spec: bloodpoint.core.Run) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let folder = ""
+    for attempt in 0..100u64 {
+        folder = "${std.sys.temp_dir()}/bloodpoint-${std.rand.splitmix_word(std.perf.now_ns(), attempt)}"
+        let made = try { std.sys.Fs.create_dir_mode(folder, 448)? }
+        if made is .Ok(_) { break }
+        if attempt == 99 { made? }
+    }
+    std.sys.Fs.write("${folder}/${spec.executor.filename}", std.bytes.of_str(spec.code))?
+    folder
+}
+
+/// Removes the files of a run. The system clears its temporary folder anyway, so failing is fine.
+priv fn remove(folder: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(folder) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+/// A command as arguments for `env`, which finds the program and sets its variables.
+priv fn arguments(spec: bloodpoint.core.Run, command: [str], folder: str) -> Vec<str> {
+    let args: Vec<str> = []
+    for (name, value) in spec.env { args.push("${name}=${value}") }
+    for (name, value) in spec.executor.env { args.push("${name}=${value}") }
+    for part in command { args.push(part.replace("$$pwd", folder)) }
+    args
+}
+
+priv fn Job.next_command(
+    mut j: Job,
+    cwd: str,
+    size: bloodpoint.core.Size,
+) needs { std.sys.Process, pty.PtySys } fails { std.sys.IoError } {
+    let args = arguments(j.spec, j.spec.executor.commands[j.started], j.folder)
+    let is_last = j.started + 1 == j.spec.executor.commands.len()
+    j.started += 1
+    // Only the program itself gets the terminal, not the commands that build it.
+    if j.spec.pty.is_some() && is_last {
+        let options = pty.SpawnOptions {
+            cwd: cwd.clone(),
+            size: pty.WinSize { rows: size.height.to_u16(), cols: size.width.to_u16() },
+            env: .Overlay { set: [("TERM", "xterm-256color")], unset: [] },
+        }
+        let child = pty.Pty.spawn("/usr/bin/env", args, options)?
+        j.terminal.push(move child)
+        j.screen.push(vt.Terminal.new(size.height, size.width))
+        return
+    }
+    let command = std.sys.command("/usr/bin/env")
+    command.args = args
+    command.cwd = cwd.clone()
+    // Its own group, so that stopping it also stops what it started.
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, options)?
+    j.pipe.push(move child)
+}
+
+/// Stops what is still running, and everything it started.
+priv fn Job.drop(move j: Job) needs { std.sys.Process, pty.PtySys, std.os.Libc } {
+    let Job { pipe, terminal, .. } = j
+    for child in move pipe { child.abort() }
+    for child in move terminal { let _ = child.kill_and_close() }
+}
+
+/// Reads what is waiting without blocking. Returns whether the command has closed its output.
+priv fn Job.read(mut j: Job) -> bool needs { pty.PtySys, std.os.Libc } {
+    let total: u64 = 0
+    while total < MOST_PER_POLL {
+        let bytes = std.bytes.Bytes.new()
+        if !j.terminal.is_empty() {
+            let count = try { j.terminal[0].read_within(mut bytes, std.time.millis(0))? } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => return j.terminal[0].is_eof(),
+                std.sys.IoError { .. } => return true,
+            }
+            j.screen[0].feed(bytes.view_of())
+            let events: Vec<vt.Event> = []
+            j.screen[0].drain_events(mut events)
+            for event in events {
+                // A program that has just ended can't read the answer.
+                if event is .Reply(answer) { let _ = j.terminal[0].write_some(answer.view_of()) catch { std.sys.IoError { .. } => 0 } }
+            }
+            if j.terminal[0].is_eof() { return true }
+            total += count
+            continue
+        }
+        if j.pipe.is_empty() { return true }
+        let count = try { j.pipe[0].read_stdout_within(mut bytes, 0)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return false,
+            std.sys.IoError { .. } => return true,
+        }
+        if count == 0 { return true }
+        let quiet = j.spec.executor.quiet && j.started < j.spec.executor.commands.len()
+        if quiet { j.hidden.push_bytes(bytes.view_of()) } else { j.output.push_bytes(bytes.view_of()) }
+        total += count
+    }
+    false
+}
+
+/// Waits for a command that has closed its output, and returns whether it worked.
+priv fn Job.finish(mut j: Job) -> bool needs { std.sys.Process, pty.PtySys, std.os.Libc } {
+    let pipe = std.mem.replace(mut j.pipe, [])
+    let terminal = std.mem.replace(mut j.terminal, [])
+    let worked = false
+    for child in move pipe {
+        let exit = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+        worked = exit == .Code { code: 0 }
+    }
+    for child in move terminal { worked = child.close().is_success() }
+    worked
+}
+
+priv fn Job.show(j: Job, mut state: bloodpoint.core.RunState) {
+    if !j.screen.is_empty() {
+        state.screen = .Some(screen_frame(j.screen[0]))
+        let cursor = j.screen[0].cursor()
+        state.cursor = if cursor.visible { .Some((cursor.row, cursor.col)) } else { .None }
+        return
+    }
+    if j.spec.kind == .Image { return }
+    let text = std.text.from_utf8_lossy(j.output)
+    state.lines = bloodpoint.core.read_ansi(text.lines())
+    for line in state.lines { state.widest = std.num.max(state.widest, bloodpoint.core.Line.new(line).width()) }
+}
+
+/// Moves every job along. Never waits for one.
+pub fn Runner.poll(
+    mut r: Runner,
+    size: bloodpoint.core.Size,
+) -> News needs { std.sys.Process, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let news = News {}
+    let jobs = std.mem.replace(mut r.jobs, [])
+    for job in move jobs {
+        let before = job.output.len()
+        let closed = job.read()
+        let is_screen = !job.screen.is_empty()
+        if job.output.len() != before || is_screen {
+            job.show(mut r.states[job.run])
+            news.changed = true
+        }
+        let too_long = std.perf.now_ns() - job.since > LONGEST_NS
+        if job.output.len() + job.hidden.len() > MOST_OUTPUT || too_long {
+            let why = if too_long { "[stopped after 10 minutes]" } else { "[stopped after printing 1 MB]" }
+            r.states[job.run].lines.push([bloodpoint.core.Text.plain(why)])
+            r.end(move job, false)
+            news.changed = true
+            continue
+        }
+        if !closed {
+            r.jobs.push(move job)
+            continue
+        }
+        news.changed = true
+        let worked = job.finish()
+        if worked && job.started < job.spec.executor.commands.len() {
+            job.hidden.clear()
+            job.next_command(r.folder, size) catch { std.sys.IoError { .. } => {
+                r.end(move job, false)
+                continue
+            } }
+            r.jobs.push(move job)
+            continue
+        }
+        if !worked && !job.hidden.is_empty() {
+            job.output.push_bytes(job.hidden.view_of())
+            job.show(mut r.states[job.run])
+        }
+        if job.spec.kind == .Image {
+            if worked { news.images.push((job.run, job.output.clone())) } else {
+                r.states[job.run].lines = plain(std.text.from_utf8_lossy(job.output))
+            }
+        }
+        r.end(move job, worked)
+    }
+    news
+}
+
+/// Stops a job if it is still running, and removes its files.
+priv fn Runner.end(
+    mut r: Runner,
+    move job: Job,
+    worked: bool,
+) needs { std.sys.Process, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    r.states[job.run].status = if worked { .Success } else { .Failure }
+    let _ = remove(job.folder)
+    job.drop()
+}
+
+/// Stops everything, including the processes that the code started. Returns whether anything ran.
+pub fn Runner.stop(mut r: Runner) -> bool needs { std.sys.Process, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let jobs = std.mem.replace(mut r.jobs, [])
+    let any = !jobs.is_empty()
+    for job in move jobs {
+        r.states[job.run].lines.push([bloodpoint.core.Text.plain("[stopped]")])
+        r.end(move job, false)
+    }
+    any
+}
+
+/// Stops everything for good. Returns what the runs have shown.
+pub fn Runner.close(
+    move r: Runner,
+) -> Vec<bloodpoint.core.RunState> needs { std.sys.Process, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let _ = r.stop()
+    let Runner { jobs, states, .. } = r
+    for job in move jobs { job.drop() }
+    states
+}
+
+/// Runs code with the whole terminal, and waits for it. The caller has let go of the terminal.
+pub fn Runner.hand_over(
+    mut r: Runner,
+    run: u64,
+    spec: bloodpoint.core.Run,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let state = bloodpoint.core.RunState { status: .Failure }
+    let folder = write_code(spec) catch { std.sys.IoError { path, .. } => {
+        state.lines = plain("error creating temporary directory: ${path}")
+        r.states[run] = state
+        return
+    } }
+    state.status = .Success
+    for command in spec.executor.commands {
+        let words: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str("/usr/bin/env"))]
+        for word in arguments(spec, command, folder) { words.push(std.bytes.Bytes.from_vec(std.bytes.of_str(word))) }
+        let process = std.sys.RawCommand.new(words)
+        if !r.folder.is_empty() { process.in_dir(r.folder) }
+        // The same group, so that Ctrl+C reaches it.
+        let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+        let worked = try { std.sys.run_raw_inherit(process, options)? == .Code { code: 0 } } catch { std.sys.IoError { .. } => false }
+        if !worked {
+            state.status = .Failure
+            break
+        }
+    }
+    let _ = remove(folder)
+    r.states[run] = state
+}

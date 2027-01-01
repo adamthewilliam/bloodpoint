@@ -1,0 +1,28 @@
+/// Turns what the terminal reports into key presses.
+namespace bloodpoint.app
+
+priv const NAMED: [(u32, str); 14] = [
+    (terminal.KEY_LEFT, "<left>"),
+    (terminal.KEY_RIGHT, "<right>"),
+    (terminal.KEY_UP, "<up>"),
+    (terminal.KEY_DOWN, "<down>"),
+    (terminal.KEY_PAGE_UP, "<page_up>"),
+    (terminal.KEY_PAGE_DOWN, "<page_down>"),
+    (terminal.KEY_HOME, "<home>"),
+    (terminal.KEY_END, "<end>"),
+    (terminal.KEY_ENTER, "<enter>"),
+    (terminal.KEY_ESCAPE, "<esc>"),
+    (terminal.KEY_TAB, "<tab>"),
+    (terminal.KEY_BACKSPACE, "<backspace>"),
+    (terminal.KEY_INSERT, "<insert>"),
+    (terminal.KEY_DELETE, "<delete>"),
+]
+
+pub fn press(event: terminal.Event) -> Option<bloodpoint.core.Press> {
+    let .Key { code, mods, kind, .. } = event else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    let control = mods & ui.tokens.MOD_CTRL != 0
+    for (named, key) in NAMED { if named == code { return .Some(bloodpoint.core.Press { key: key.clone(), control }) } }
+    if code < 32 || code >= 57344 && code < 63744 { return .None }
+    .Some(bloodpoint.core.Press { key: std.text.from_scalar(code), control })
+}

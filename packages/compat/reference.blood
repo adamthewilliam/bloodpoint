@@ -1,0 +1,115 @@
+/// Reads the screens saved from the reference program.
+namespace bloodpoint.compat
+
+@derive(std.Json)
+pub struct SavedStyle { fg: Option<str>, bg: Option<str>, size: u8, attributes: Vec<str> }
+
+@derive(std.Json)
+pub struct SavedRun { style: u64, text: Option<str>, cells: Option<Vec<str>> }
+
+@derive(Copy, std.Json)
+pub struct SavedImage { row: u64, column: u64, columns: u64, rows: u64 = 0, z_index: i64 = 0 }
+
+@derive(std.Json)
+pub struct SavedFrame {
+    background: Option<str>
+    styles: Vec<SavedStyle>
+    lines: Vec<Vec<SavedRun>>
+    images: Vec<SavedImage>
+}
+
+/// One line written by `reference --dump-grid`: a step of a slide, or a modal over the first slide.
+@derive(std.Json)
+pub struct SavedStep {
+    slide: Option<u64>
+    step: Option<u64>
+    modal: Option<str>
+    frame: Option<SavedFrame>
+    error: Option<str>
+}
+
+pub struct BadReference { why: str }
+
+priv fn color(name: str) -> bloodpoint.core.Color fails { BadReference } {
+    match name {
+        "Black" => .Black,
+        "DarkGrey" => .DarkGrey,
+        "Red" => .Red,
+        "DarkRed" => .DarkRed,
+        "Green" => .Green,
+        "DarkGreen" => .DarkGreen,
+        "Yellow" => .Yellow,
+        "DarkYellow" => .DarkYellow,
+        "Blue" => .Blue,
+        "DarkBlue" => .DarkBlue,
+        "Magenta" => .Magenta,
+        "DarkMagenta" => .DarkMagenta,
+        "Cyan" => .Cyan,
+        "DarkCyan" => .DarkCyan,
+        "White" => .White,
+        "Grey" => .Grey,
+        hex => {
+            let bytes = std.enc.hex_decode_vec(hex) catch { _ => fail BadReference { why: "color ${hex}" } }
+            if bytes.len() != 3 { fail BadReference { why: "color ${hex}" } }
+            .Rgb { r: bytes[0], g: bytes[1], b: bytes[2] }
+        }
+    }
+}
+
+priv fn optional_color(name: Option<str>) -> Option<bloodpoint.core.Color> fails { BadReference } {
+    match name {
+        .Some(known) => .Some(color(known)?),
+        .None => .None,
+    }
+}
+
+priv fn style(saved: SavedStyle) -> bloodpoint.core.Style fails { BadReference } {
+    bloodpoint.core.Style {
+        fg: optional_color(saved.fg)?,
+        bg: optional_color(saved.bg)?,
+        bold: saved.attributes.contains("bold"),
+        italics: saved.attributes.contains("italics"),
+        strikethrough: saved.attributes.contains("strikethrough"),
+        underlined: saved.attributes.contains("underlined"),
+        superscript: saved.attributes.contains("superscript"),
+        size: saved.size,
+    }
+}
+
+pub fn SavedFrame.to_frame(saved: SavedFrame) -> bloodpoint.core.Frame fails { BadReference } {
+    let styles: Vec<bloodpoint.core.Style> = []
+    for s in saved.styles { styles.push(style(s)?) }
+    let cells: Vec<bloodpoint.core.Cell> = []
+    let width: u64 = 0
+    for line in saved.lines {
+        let start = cells.len()
+        for run in line {
+            if run.style >= styles.len() { fail BadReference { why: "style ${run.style}" } }
+            let style = styles[run.style]
+            if run.text is .Some(text) {
+                let at: u64 = 0
+                while at < text.len() {
+                    let next = at + std.text.decode_char(text, at).len
+                    cells.push(bloodpoint.core.Cell { text: text[at..next].clone(), style })
+                    at = next
+                }
+            }
+            if run.cells is .Some(texts) {
+                for text in texts { cells.push(bloodpoint.core.Cell { text: text.clone(), style }) }
+            }
+        }
+        if start == 0 { width = cells.len() }
+        if cells.len() - start != width { fail BadReference { why: "uneven rows" } }
+    }
+    let images: Vec<bloodpoint.core.Shown> = []
+    for i in saved.images {
+        let at = bloodpoint.core.Placement { row: i.row, column: i.column, rows: i.rows, columns: i.columns, z_index: i.z_index }
+        images.push(bloodpoint.core.Shown { image: 0, at })
+    }
+    bloodpoint.core.Frame {
+        size: bloodpoint.core.Size { width, height: saved.lines.len() },
+        background: optional_color(saved.background)?,
+        cells: move cells,
+        images: move images,
+    }
+}

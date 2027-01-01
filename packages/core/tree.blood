@@ -1,0 +1,126 @@
+/// YAML as a plain tree, so that themes can be layered on top of each other.
+namespace bloodpoint.core
+
+pub enum Tree {
+    Empty
+    /// A value, and whether it was written in quotes.
+    Value { text: str, quoted: bool }
+    List(Vec<Tree>)
+    Map(Vec<(str, Tree)>)
+}
+
+/// Text that isn't valid YAML. Lines start at 1.
+pub struct BadYaml { line: u64, why: str }
+
+pub fn Tree.parse(text: str) -> Tree fails { BadYaml } {
+    let doc = yaml.Doc.parse(text) catch { yaml.Error { line, msg, .. } => fail BadYaml { line, why: msg.clone() } }
+    let .Some(root) = doc.root_id() else { return .Empty }
+    convert(doc, root, 0)?
+}
+
+/// Deeper nesting than any real deck or theme, but far from what would overflow the stack.
+priv const MAX_DEPTH: u64 = 64
+
+/// `!fixed 1` means the same as `{fixed: 1}`.
+priv fn convert(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> Tree fails { BadYaml } {
+    let value = untagged(doc, id, depth)?
+    let .Some(tag) = doc.tag(id) else { return value }
+    let name = std.text.from_utf8_lossy(tag)
+    if !name.starts_with("!") || name.starts_with("!!") || name.len() < 2 { return value }
+    .Map([(name[1..].clone(), value)])
+}
+
+priv fn untagged(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> Tree fails { BadYaml } {
+    if depth > MAX_DEPTH { fail BadYaml { line: 1, why: "nested too deeply" } }
+    match doc.kind(id) {
+        .Scalar => {
+            let text = doc.as_str(id) ?? ""
+            let quoted = !(doc.scalar_style(id) is .Plain)
+            if !quoted && (text.is_empty() || text == "~" || text == "null") { return .Empty }
+            .Value { text, quoted }
+        }
+        .Alias => {
+            let .Some(target) = doc.resolve(id) else { fail BadYaml { line: 1, why: "unknown alias" } }
+            convert(doc, target, depth + 1)?
+        }
+        .Doc => {
+            let .Some(child) = doc.first_child(id) else { return .Empty }
+            convert(doc, child, depth + 1)?
+        }
+        .Seq => {
+            let items: Vec<Tree> = []
+            let next = doc.first_child(id)
+            while next is .Some(child) {
+                items.push(convert(doc, child, depth + 1)?)
+                next = doc.next_child(id, child)
+            }
+            .List(items)
+        }
+        .Map => {
+            let entries: Vec<(str, Tree)> = []
+            let next = doc.first_child(id)
+            while next is .Some(key) {
+                let .Some(value) = doc.next_child(id, key) else { break }
+                entries.push((doc.as_str(key) ?? "", convert(doc, value, depth + 1)?))
+                next = doc.next_child(id, value)
+            }
+            .Map(entries)
+        }
+    }
+}
+
+/// The value under a key, or `Empty`.
+pub fn Tree.get(t: Tree, key: str) -> Tree {
+    if t is .Map(entries) {
+        for i in 0..entries.len() { if entries[i].0 == key { return entries[i].1.clone() } }
+    }
+    .Empty
+}
+
+pub fn Tree.is_empty(t: Tree) -> bool { t is .Empty }
+
+pub fn Tree.keys(t: Tree) -> Vec<str> {
+    let .Map(entries) = t else { return [] }
+    entries.map { e => e.0.clone() }
+}
+
+/// Puts `top` over `base`. Maps are combined key by key, and anything else in `top` wins.
+pub fn Tree.over(top: Tree, base: Tree) -> Tree {
+    if top.is_empty() { return base.clone() }
+    let .Map(above) = top else { return top.clone() }
+    let .Map(below) = base else { return top.clone() }
+    let out: Vec<(str, Tree)> = []
+    for (key, value) in below { out.push((key.clone(), top.get(key).over(value))) }
+    for (key, value) in above { if base.get(key).is_empty() && !base.keys().contains(key) { out.push((key.clone(), value.clone())) } }
+    .Map(out)
+}
+
+pub fn Tree.text(t: Tree) -> Option<str> {
+    if t is .Value { text, .. } { .Some(text.clone()) } else { .None }
+}
+
+pub fn Tree.number(t: Tree) -> Option<u64> {
+    let .Value { text, quoted: false } = t else { return .None }
+    let n = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow => return .None }
+    .Some(n)
+}
+
+pub fn Tree.boolean(t: Tree) -> Option<bool> {
+    let .Value { text, quoted: false } = t else { return .None }
+    match text { "true" => .Some(true), "false" => .Some(false), _ => .None }
+}
+
+/// Text, but not something YAML reads as a number or a boolean.
+pub fn Tree.string(t: Tree) -> Option<str> {
+    let .Value { text, quoted } = t else { return .None }
+    if quoted { return .Some(text.clone()) }
+    if t.boolean().is_some() || is_number(text) { return .None }
+    .Some(text.clone())
+}
+
+priv fn is_number(text: str) -> bool {
+    let first = text.byte(0)
+    if !(first >= '0' && first <= '9' || first == '-' || first == '+' || first == '.') { return false }
+    let _ = std.num.parse_f64(text) catch { std.Malformed { .. } => return false }
+    true
+}

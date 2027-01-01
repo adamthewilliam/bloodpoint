@@ -1,0 +1,8 @@
+/// Decks and images from the disk.
+namespace bloodpoint.runner
+
+pub layer Files.Disk: bloodpoint.core.Files needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { bloodpoint.core.MissingFile } {
+        std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail bloodpoint.core.MissingFile { path: path.clone() } }
+    }
+}

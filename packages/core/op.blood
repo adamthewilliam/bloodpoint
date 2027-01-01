@@ -1,0 +1,88 @@
+/// The steps that draw a slide, in order. They don't depend on the size of the screen.
+namespace bloodpoint.core
+
+@derive(Copy, Eq, Show)
+pub enum ImageSize {
+    /// Its own size, or smaller if that doesn't fit.
+    Natural
+    /// A percentage of the available width.
+    Width(u64)
+    Stretch
+    /// Fills the screen, cutting off what doesn't fit.
+    Cover
+    /// As large as fits.
+    Contain
+    Cells { columns: u64, rows: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ImageSpot { Cursor, Center, Right }
+
+@derive(Copy, Eq, Show)
+pub struct ImageOp {
+    /// An index into the talk's images.
+    image: u64
+    size: ImageSize
+    spot: ImageSpot = .Center
+    z_index: i64
+    /// Whether text that follows starts where the image does, rather than below it.
+    behind: bool = false
+    opacity: u64 = 100
+}
+
+/// A line inside a block of a given width, such as a quote or code.
+@derive(Eq, Show)
+pub struct BlockLine {
+    prefix: Text = Text { text: "" }
+    /// Whether wrapped rows start with the prefix too, instead of spaces.
+    repeat_prefix: bool = false
+    right_padding: u64 = 0
+    line: Line
+    block_width: u64
+    block_color: Option<Color> = .None
+    align: Alignment
+    /// Whether this is code that was colored. Its cells are marked, because the colors aren't exact.
+    highlighted: bool = false
+}
+
+@derive(Eq, Show)
+pub enum FooterContent { Text(Line), Image(u64) }
+
+@derive(Eq, Show)
+pub enum Op {
+    Clear
+    /// Narrows the area that follows is drawn in, until the matching `EndArea`.
+    Area { margin: Margin, top: u64, bottom: u64 }
+    EndArea
+    Colors { fg: Option<Color>, bg: Option<Color> }
+    ToMiddle
+    ToRow(u64)
+    ToBottomRow(u64)
+    Text { line: Line, align: Alignment }
+    Block(BlockLine)
+    Break
+    /// A horizontal line with an optional heading in the middle. Without a width it fills the area.
+    Rule { width: Option<u64>, heading: Vec<Text>, size: u8 }
+    /// A line of code. Which lines are lit changes from step to step.
+    Code { bright: BlockLine, dim: BlockLine, turn: Option<u64>, lit: Vec<bool> }
+    /// How far a run is.
+    Status { run: u64, width: Option<u64>, size: u8 }
+    /// What a run has printed.
+    Output { run: u64, width: u64, align: Alignment, style: Style, padding: Padding, size: u8 }
+    /// The screen of a run that has its own terminal.
+    Terminal { run: u64, size: u8 }
+    /// The image a run made.
+    RunImage(u64)
+    /// Shown instead of the output of a run that isn't allowed.
+    Refusal { run: u64, line: Line, align: Alignment }
+    /// What a run printed when it failed, in the color for failures.
+    Failure(u64)
+    Image(ImageOp)
+    Columns(Vec<u64>, Margin, Option<Style>)
+    Column(u64)
+    EndColumns
+    Footer { left: Option<FooterContent>, center: Option<FooterContent>, right: Option<FooterContent>, height: u64 }
+    Progress { character: str, style: Style, slide: u64, slides: u64 }
+    /// Centers a box of the given size on the whole screen.
+    Box { width: u64, height: u64 }
+}

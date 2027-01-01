@@ -1,0 +1,53 @@
+/// Finds out what the terminal can do by asking it.
+namespace bloodpoint.term
+
+/// Asks about everything at once. The last question is one that every terminal answers.
+pub const QUESTIONS: str = "\u{1b}_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\u{1b}\\\u{1b}]11;?\u{1b}\\\u{1b}[1;1H\u{1b}]66;s=2; \u{1b}\\\u{1b}[6n\u{1b}[1;1H\u{1b}]66;n=1:d=2; \u{1b}\\\u{1b}[6n\u{1b}[1;1H\u{1b}[2K\u{1b}[c"
+
+@derive(Copy, Eq, Show)
+pub struct Answers { kitty: bool = false, sixel: bool = false, font_sizes: bool = false, small_text: bool = false, light: Option<bool> = .None }
+
+/// Whether the answer to the last question has arrived.
+pub fn is_answered(text: str) -> bool { device_answer(text).is_some() }
+
+/// The answer to `ESC [ c`, such as `62;4;22`.
+priv fn device_answer(text: str) -> Option<str> {
+    let at = text.find("\u{1b}[?") catch { std.NotFound { .. } => return .None }
+    let rest = text[at + 3..].clone()
+    let end = rest.find("c") catch { std.NotFound { .. } => return .None }
+    .Some(rest[0..end].clone())
+}
+
+pub fn Answers.read(text: str) -> Answers {
+    let a = Answers { kitty: text.contains("_Gi=31;OK") }
+    if device_answer(text) is .Some(features) { a.sixel = features.split(";").map { f => f.clone() }.contains("4") }
+    // Where the cursor went after a character two cells wide, and after one of half a cell.
+    let columns: Vec<str> = []
+    let rest = text.clone()
+    while true {
+        let at = rest.find("\u{1b}[1;") catch { std.NotFound { .. } => break }
+        rest = rest[at + 4..].clone()
+        let end = rest.find("R") catch { std.NotFound { .. } => break }
+        columns.push(rest[0..end].clone())
+    }
+    if columns.len() == 2 {
+        a.font_sizes = columns[0] == "3"
+        a.small_text = columns[1] == "2"
+    }
+    let color = text.find("]11;rgb:") catch { std.NotFound { .. } => return a }
+    let channels = text[color + 8..].clone()
+    let end: u64 = 0
+    while end < channels.len() && channels.byte(end) != 27 && channels.byte(end) != 7 { end += 1 }
+    let sum: u64 = 0
+    let count: u64 = 0
+    let rgb = channels[0..end].clone()
+    for part in rgb.split("/") {
+        // The first two digits are enough. Channels have two or four.
+        if part.len() < 2 { return a }
+        let pair = std.enc.hex_decode_vec(part[0..2]) catch { std.Malformed { .. } => return a }
+        sum += pair[0].to_u64()
+        count += 1
+    }
+    if count == 3 { a.light = .Some(sum > 3 * 127) }
+    a
+}

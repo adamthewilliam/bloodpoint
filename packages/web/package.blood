@@ -1,0 +1,5 @@
+Package {
+    name: "bloodpoint.web"
+    caps: []
+    deps: [Dep { name: "bloodpoint.core" }, Dep { name: "bloodpoint.font" }]
+}

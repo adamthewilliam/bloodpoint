@@ -1,0 +1,240 @@
+namespace bloodpoint.core
+
+/// Where decks, images and themes come from. The program that uses `core` provides it.
+pub service Files {
+    fn read(path: str) -> Vec<u8> fails { MissingFile }
+}
+
+/// How a deck is opened.
+pub struct Setup {
+    options: Options = Options {}
+    /// The theme for decks that don't choose one.
+    theme: Tree = Tree.Empty
+    /// Whether to use `theme` even for decks that do.
+    force_theme: bool = false
+    /// Languages the presenter has set up, over the ones that come with Bloodpoint.
+    executors: Tree = Tree.Empty
+    /// The presenter's own themes, by name.
+    themes: Vec<(str, Tree)> = []
+}
+
+/// `shapes` is set for drawings, which can be drawn again at any size. See `bloodpoint.diagram.redraw`.
+pub struct LoadedImage { path: str, bytes: Vec<u8>, info: ImageInfo, shapes: str = "" }
+
+/// Part of a slide that appears at once.
+pub struct Chunk {
+    ops: Vec<Op>
+    /// How many steps each code block takes to light up all its lines.
+    turns: Vec<u64> = []
+}
+
+pub struct Slide {
+    title: Vec<Text>
+    chunks: Vec<Chunk>
+    footer: Vec<Op>
+    notes: Vec<str>
+}
+
+pub struct Talk { slides: Vec<Slide>, theme: Theme, options: Options, images: Vec<LoadedImage>, runs: Vec<Run>, files: Vec<str>, title: Option<str> }
+
+/// What to call the talk: its title, or else the name of its file.
+pub fn Talk.name(t: Talk, path: str) -> str {
+    if t.title is .Some(title) {
+        let out = ""
+        for piece in read_line(title.lines()[0]) ?? [RawText.plain(title)] { out.push(piece.text) }
+        return printable(out)
+    }
+    let folder = folder(path)
+    if folder.is_empty() { path.clone() } else { path[folder.len() + 1..].clone() }
+}
+
+pub struct MissingFile { path: str }
+
+/// Settings that change how a deck is read. The defaults are the reference program's.
+@derive(Eq, Show, std.Json)
+pub struct Options {
+    allow_mutations: bool = true
+    implicit_slide_ends: bool = false
+    command_prefix: str = ""
+    image_attribute_prefix: str = "image:"
+    incremental_lists: bool = false
+    incremental_tables: bool = false
+    end_slide_shorthand: bool = false
+    strict_front_matter_parsing: bool = true
+    enable_snippet_execution: bool = false
+    enable_snippet_execution_replace: bool = false
+    render_speaker_notes_only: bool = false
+    auto_render_languages: Vec<str> = []
+    font_size_supported: bool = false
+    pause_before_incremental_lists: bool = true
+    pause_after_incremental_lists: bool = true
+    pause_before_incremental_tables: bool = true
+    pause_after_incremental_tables: bool = true
+    pause_create_new_slide: bool = false
+    list_item_newlines: u64 = 1
+    validate_snippets: bool = false
+    layout_grid: bool = false
+    h1_slide_titles: bool = false
+    cycle_presentation: bool = false
+}
+
+/// How many steps a chunk has: one to appear, and one for each time the lit lines change.
+priv fn Chunk.steps(c: Chunk) -> u64 {
+    let steps: u64 = 1
+    for turns in c.turns { steps += turns - 1 }
+    steps
+}
+
+/// How many steps a slide has. A slide without pauses has one.
+pub fn Slide.steps(s: Slide) -> u64 {
+    let steps: u64 = 0
+    for c in s.chunks { steps += c.steps() }
+    steps
+}
+
+/// The chunk that a step is in, and how far into it the step is.
+pub fn Slide.chunk_at(s: Slide, step: u64) -> (u64, u64) {
+    let left = step
+    for i in 0..s.chunks.len() {
+        let steps = s.chunks[i].steps()
+        if left < steps { return (i, left) }
+        left -= steps
+    }
+    let last = s.chunks.len() - 1
+    (last, s.chunks[last].steps() - 1)
+}
+
+/// The first step at which a chunk is visible.
+pub fn Slide.first_step(s: Slide, chunk: u64) -> u64 {
+    let step: u64 = 0
+    for i in 0..chunk { step += s.chunks[i].steps() }
+    step
+}
+
+/// Everything visible on a slide at a step, counted from 0.
+pub fn Slide.ops(s: Slide, step: u64) -> Vec<Op> {
+    let out: Vec<Op> = []
+    let (current, within) = s.chunk_at(step)
+    for i in 0..=current {
+        let c: view Chunk = s.chunks[i]
+        // Code blocks take turns: the first one goes through all its lines before the next one.
+        let left = if i == current { within } else { c.steps() - 1 }
+        let shown: Vec<u64> = []
+        for turns in c.turns {
+            let used = std.num.min(left, turns - 1)
+            shown.push(used)
+            left -= used
+        }
+        for op in c.ops {
+            if op is .Code { bright, dim, turn, lit } {
+                let group: u64 = if turn is .Some(t) { shown[t] } else { 0 }
+                out.push(.Block(if lit[group] { bright.clone() } else { dim.clone() }))
+            } else {
+                out.push(op.clone())
+            }
+        }
+    }
+    out.append_cloned(s.footer)
+    out
+}
+
+pub fn Talk.assets(t: Talk, runs: [RunState]) -> Assets {
+    let looks = RunLooks {
+        running: t.theme.output_running,
+        success: t.theme.output_success,
+        failure: t.theme.output_failure,
+        not_started: t.theme.output_not_started,
+        screen: t.theme.pty,
+        cursor: t.theme.pty_cursor.clone(),
+        cursor_highlight: t.theme.pty_cursor_highlight,
+        standby: t.theme.pty_standby.clone(),
+    }
+    let states: Vec<RunState> = []
+    for i in 0..t.runs.len() { states.push(if i < runs.len() { runs[i].clone() } else { RunState {} }) }
+    Assets { images: t.images.map { i => i.info }, runs: t.runs.clone(), states, looks, base: t.theme.base }
+}
+
+/// Draws a step of a slide, with a box over it if there is one. `runs` is how far each run is.
+pub fn Talk.draw(t: Talk, at: At, screen: Screen, over: [Op], runs: [RunState]) -> Frame fails { TooSmall } {
+    let ops = t.slides[at.slide].ops(at.step)
+    for op in over { ops.push(op.clone()) }
+    layout(ops, t.assets(runs), screen)?
+}
+
+/// The title in plain text, or nothing if there is none.
+pub fn Slide.title_text(s: Slide) -> str {
+    let out = ""
+    for piece in s.title { out.push(piece.text) }
+    printable(out)
+}
+
+/// How many rows of a slide are below the screen, once there is room for them.
+pub fn Talk.hidden_rows(t: Talk, at: At, screen: Screen, runs: [RunState]) -> u64 fails { TooSmall } {
+    let tall = screen
+    // More room can move things that stick to the bottom, so this may take another look.
+    for _ in 0..4u64 {
+        let more = t.draw(at, tall, [], runs)?.overflow
+        if more == 0 { break }
+        tall = tall.taller(more)
+    }
+    tall.size.height - screen.size.height
+}
+
+/// Like `draw`, with the first `scroll` rows of a slide that doesn't fit moved out of the way.
+pub fn Talk.draw_scrolled(t: Talk, at: At, screen: Screen, scroll: u64, runs: [RunState]) -> Frame fails { TooSmall } {
+    let hidden = t.hidden_rows(at, screen, runs)?
+    let whole = t.draw(at, screen.taller(hidden), [], runs)?
+    let up = std.num.min(scroll, hidden)
+    let f = Frame.blank(screen.size)
+    f.background = whole.background
+    let first = up * screen.size.width
+    for i in 0..f.cells.len() { f.cells[i] = whole.cells[first + i].clone() }
+    for shown in whole.images {
+        // A part of an image can't be shown, so it appears once all of it fits.
+        if shown.at.row < up || shown.at.row + shown.at.rows > up + screen.size.height { continue }
+        let moved = shown
+        moved.at.row -= up
+        f.images.push(moved)
+    }
+    f.overflow = hidden - up
+    f
+}
+
+priv fn Screen.taller(s: Screen, rows: u64) -> Screen {
+    let height = s.size.height + rows
+    Screen { size: Size { width: s.size.width, height }, pixel_width: s.pixel_width, pixel_height: s.pixel_height * height / s.size.height }
+}
+
+/// A place in a talk. Slides and steps count from 0.
+@derive(Copy, Eq, Show)
+pub struct At { slide: u64 = 0, step: u64 = 0 }
+
+/// The step after this one, or `None` at the end.
+pub fn Talk.next(t: Talk, at: At) -> Option<At> {
+    if at.step + 1 < t.slides[at.slide].steps() { return .Some(At { slide: at.slide, step: at.step + 1 }) }
+    if at.slide + 1 < t.slides.len() { return .Some(At { slide: at.slide + 1 }) }
+    if t.options.cycle_presentation && t.slides.len() > 0 { return .Some(At {}) }
+    .None
+}
+
+/// The step before this one, or `None` at the start.
+pub fn Talk.previous(t: Talk, at: At) -> Option<At> {
+    if at.step > 0 { return .Some(At { slide: at.slide, step: at.step - 1 }) }
+    if at.slide == 0 { return .None }
+    .Some(At { slide: at.slide - 1, step: t.slides[at.slide - 1].steps() - 1 })
+}
+
+/// The runs that are visible at a step.
+pub fn Talk.runs_at(t: Talk, at: At) -> Vec<u64> {
+    let (chunk, _) = t.slides[at.slide].chunk_at(at.step)
+    let out: Vec<u64> = []
+    for i in 0..t.runs.len() { if t.runs[i].slide == at.slide && t.runs[i].chunk <= chunk { out.push(i) } }
+    out
+}
+
+/// Adds an image that a run made, and returns its index.
+pub fn Talk.add_image(mut t: Talk, move bytes: Vec<u8>) -> Option<u64> {
+    let header = image.inspect(bytes, image.Caps.default()) catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
+    t.images.push(LoadedImage { path: "", bytes, info: ImageInfo { width: header.w.to_u64(), height: header.h.to_u64() } })
+    .Some(t.images.len() - 1)
+}

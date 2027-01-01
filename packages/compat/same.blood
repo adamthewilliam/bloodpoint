@@ -1,0 +1,90 @@
+/// Writes pages, and what the terminal shows, so that a browser can compare them.
+/// `compat/browser/check` runs it.
+namespace bloodpoint.compat.same
+
+/// A cell as the page should draw it.
+priv fn cell(frame: bloodpoint.core.Frame, at: u64) -> str {
+    let c: view bloodpoint.core.Cell = frame.cells[at]
+    let background = frame.background_at(at)
+    let behind = if background == frame.background { "" } else if background is .Some(color) { bloodpoint.web.css(color) } else { "" }
+    let s = c.style
+    // The rest of a wide or large space is as empty as its start.
+    let head = at
+    while head > 0 && frame.cells[head].text.is_empty() { head -= 1 }
+    if frame.cells[head].text == " " && !s.underlined && !s.strikethrough { return "·${behind}" }
+    let color = if s.fg is .Some(fg) { bloodpoint.web.css(fg) } else { "#dddddd" }
+    let flags = "${if s.bold { "b" } else { "" }}${if s.italics { "i" } else { "" }}${if s.underlined { "u" } else { "" }}${if s.strikethrough { "s" } else { "" }}"
+    "${c.text}${color}${behind}${flags}${if s.size > 1 { "${s.size}" } else { "" }}"
+}
+
+priv fn rows(frame: bloodpoint.core.Frame) -> str {
+    let out: Vec<str> = []
+    for row in 0..frame.size.height {
+        let cells: Vec<str> = []
+        for column in 0..frame.size.width { cells.push(cell(frame, row * frame.size.width + column)) }
+        out.push(std.json.encode(std.text.join(cells, "|")))
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, bloodpoint.core.BadYaml } {
+    provide { std.sys.Host } {
+        let theme = bloodpoint.core.Tree.parse(bloodpoint.core.builtin_theme("dark") ?? "")?
+        let names: Vec<str> = []
+        std.sys.Fs.make_dir_all("build/browser")?
+        for folder in ["compat/examples", "compat/decks", "compat/browser", "examples"] {
+            for entry in std.sys.Fs.list(folder)? {
+                if !entry.name.ends_with(".md") { continue }
+                let options = bloodpoint.core.Options { font_size_supported: true }
+                let setup = bloodpoint.core.Setup { theme: theme.clone(), options }
+                let talk = provide { bloodpoint.runner.Files.Disk } {
+                    bloodpoint.core.Talk.open("${folder}/${entry.name}", setup) catch { bloodpoint.core.DeckError { line, why, .. } => {
+                        std.sys.Stdio.eprintln("${entry.name}, line ${line}: ${why}")
+                        return 1
+                    } }
+                }
+                let name = entry.name[0..entry.name.len() - 3].clone()
+                let page = bloodpoint.web.page(talk, [], name, .None)
+                std.sys.write_text("build/browser/${name}.html", page.html)?
+                // Every size a page could use, so that nothing here depends on which one it picked.
+                let sizes: Vec<str> = []
+                for size in bloodpoint.web.all_sizes() {
+                    let slides: Vec<str> = []
+                    for slide in 0..talk.slides.len() {
+                        let steps: Vec<str> = []
+                        for step in 0..talk.slides[slide].steps() {
+                            let frame = talk.draw(bloodpoint.core.At { slide, step }, bloodpoint.core.Screen.new(size), [], []) catch {
+                                bloodpoint.core.TooSmall { .. } => bloodpoint.core.Frame.blank(size)
+                            }
+                            steps.push(rows(frame))
+                        }
+                        slides.push("[${std.text.join(steps, ",")}]")
+                    }
+                    if page.html.contains("{\"columns\":${size.width},\"rows\":${size.height},") {
+                        sizes.push("\"${size.width}x${size.height}\":[${std.text.join(slides, ",")}]")
+                    }
+                }
+                std.sys.write_text("build/browser/${name}.js", "want[${std.json.encode(name.clone())}]={${std.text.join(sizes, ",")}};\n")?
+                // What the pages of a PDF should say, and where their links should go.
+                let pages: Vec<str> = []
+                for frames in talk.draw_fitting([], bloodpoint.core.WIDE).slides {
+                    let last: view bloodpoint.core.Frame = frames[frames.len() - 1]
+                    let urls = last.links().map { l => std.json.encode(bloodpoint.core.encoded(l.url)) }
+                    pages.push("{\"text\":${std.json.encode(bloodpoint.web.accessible_text(last))},\"links\":[${std.text.join(urls, ",")}]}")
+                }
+                std.sys.write_text("build/browser/${name}.json", "[${std.text.join(pages, ",")}]")?
+                std.sys.write_text("build/browser/${name}.path", "${folder}/${entry.name}")?
+                names.push(name)
+            }
+        }
+        // The same talk with the blood curtain, to see that it leaves nothing behind.
+        let setup = bloodpoint.core.Setup { theme: theme.clone(), options: bloodpoint.core.Options { font_size_supported: true } }
+        let talk = provide { bloodpoint.runner.Files.Disk } {
+            bloodpoint.core.Talk.open("examples/launch.md", setup) catch { bloodpoint.core.DeckError { .. } => return 1 }
+        }
+        let curtain: Option<bloodpoint.core.Transition> = .Some(bloodpoint.core.Transition.usual(.BloodCurtain))
+        std.sys.write_text("build/browser/curtain.html", bloodpoint.web.page(talk, [], "launch", curtain).html)?
+        std.sys.write_text("build/browser/names.js", "const names=${std.json.encode(names)};const want={};\n")?
+        0
+    }
+}

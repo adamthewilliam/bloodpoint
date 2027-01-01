@@ -1,0 +1,90 @@
+/// Keeps two windows that show the same deck on the same slide.
+///
+/// Each window writes its place to a small file when its presenter moves, and follows when the
+/// file changes. So either window can lead, and one that is opened again catches up at once.
+namespace bloodpoint.app
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Place {
+    slide: u64
+    step: u64
+    timer: Timer = Timer {}
+    /// How often a presenter window asked the talk to run its code.
+    runs: u64 = 0
+    /// Which window wrote this, and how often. Together they tell whether it is news.
+    writer: u64 = 0
+    count: u64 = 0
+    /// The presenter ended the talk, so the other windows close too.
+    ended: bool = false
+}
+
+/// How long the talk takes. All windows share it, so opening one again doesn't lose the time.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Timer {
+    /// What was counted before it was stopped the last time.
+    passed_ms: u64 = 0
+    /// When it was started, or 0 when it is stopped.
+    since_ms: u64 = 0
+}
+
+pub fn Timer.passed(t: Timer, now_ms: u64) -> u64 {
+    if t.since_ms == 0 || now_ms < t.since_ms { t.passed_ms } else { t.passed_ms + now_ms - t.since_ms }
+}
+
+/// Stops it, or lets it go on.
+pub fn Timer.toggle(mut t: Timer, now_ms: u64) {
+    t = if t.since_ms == 0 { Timer { passed_ms: t.passed_ms, since_ms: now_ms } } else { Timer { passed_ms: t.passed(now_ms) } }
+}
+
+/// The time starts when the talk first moves.
+pub fn Timer.begin(mut t: Timer, now_ms: u64) { if t == (Timer {}) { t.since_ms = now_ms } }
+
+pub struct Link { path: str, writer: u64, count: u64 = 0, last: Option<Place> = .None }
+
+/// The windows of one user that show the deck at `deck` share a file. No other user can read it.
+pub fn Link.open(deck: str, writer: u64) -> Link needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let base = std.sys.Env.var("XDG_RUNTIME_DIR") ?? std.sys.temp_dir()
+    let folder = "${base}/bloodpoint-${std.sys.Env.var("USER") ?? "me"}"
+    std.sys.Fs.create_dir_mode(folder, 448) catch { std.sys.IoError { path, kind } => {
+        // Another window may have just made it.
+        if !std.sys.Fs.exists(folder)? { fail std.sys.IoError { path, kind } }
+    } }
+    let full = std.sys.Fs.resolve(deck)?
+    let name: u64 = 14695981039346656037
+    for i in 0..full.len() { name = std.rand.splitmix_mix(name ^ full.byte(i).to_u64()) }
+    Link { path: "${folder}/${name}.json", writer }
+}
+
+/// Tells the other windows where we are.
+pub fn Link.send(mut l: Link, news: Place) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if l.last is .Some(known) {
+        let again = news
+        again.writer = known.writer
+        again.count = known.count
+        if again == known { return }
+    }
+    l.count += 1
+    let place = news
+    place.writer = l.writer
+    place.count = l.count
+    // Written next to it and then moved, so that nobody reads half of it.
+    let draft = "${l.path}.${l.writer}"
+    std.sys.Fs.write(draft, std.bytes.of_str(std.json.encode(place)))?
+    std.sys.Fs.rename(draft, l.path)?
+    l.last = .Some(place)
+}
+
+/// Where another window went since the last time, if anywhere.
+pub fn Link.receive(mut l: Link) -> Option<Place> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(l.path) catch { std.sys.IoError { .. } => return .None }
+    let place = std.json.decode<Place>(std.text.from_utf8_lossy(bytes)) catch { std.json.Bad { .. } => return .None }
+    if l.last is .Some(known) { if known == place { return .None } }
+    l.last = .Some(place)
+    .Some(place)
+}
+
+/// Like `send`, but a full disk must not end the talk. Then the other window stays where it is.
+pub fn Link.tell(mut l: Link, news: Place) -> bool needs { std.sys.Fs } {
+    l.send(news) catch { std.sys.IoError { .. } => return false }
+    true
+}

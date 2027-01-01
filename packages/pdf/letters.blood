@@ -1,0 +1,164 @@
+/// The fonts in a PDF, and which letters of them are used.
+namespace bloodpoint.pdf
+
+/// Letters get numbers in the order they are first used. The number stands for the text, so that
+/// copying gives exactly what is in the deck, also for letters that the font doesn't have.
+struct Letters {
+    bold: bool
+    bytes: Vec<u8>
+    numbers: std.Map<str, u64>
+    texts: Vec<str>
+    glyphs: Vec<u64>
+}
+
+fn Letters.new(bold: bool) -> Letters {
+    Letters { bold, bytes: bloodpoint.font.file(bold), numbers: std.Map.new<str, u64>(), texts: [], glyphs: [] }
+}
+
+/// The number of a letter, and whether the font can draw it.
+fn Letters.number(mut l: Letters, text: str) -> (u64, bool) {
+    if (try l.numbers.get(text)) is .Ok(known) { return (known, l.glyphs[known - 1] > 0) }
+    let glyph = glyph_of(l.bytes, text)
+    l.texts.push(text.clone())
+    l.glyphs.push(glyph)
+    // 0 means "no such letter" in every font.
+    l.numbers.insert(text.clone(), l.texts.len())
+    (l.texts.len(), glyph > 0)
+}
+
+/// The one character that says the same as a letter and its accent.
+priv fn single(text: str) -> Option<u32> {
+    let first = std.text.decode_char(text, 0)
+    let out = first.c
+    let at = first.len
+    while at < text.len() {
+        let mark = std.text.decode_char(text, at)
+        at += mark.len
+        // These only choose between ways to draw what is before them.
+        if mark.c == 0xfe0e || mark.c == 0xfe0f { continue }
+        let .Some(both) = std.text.compose(out, mark.c) else { return .None }
+        out = both
+    }
+    .Some(out)
+}
+
+priv fn glyph_of(bytes: [u8], letter: str) -> u64 {
+    let .Some(code) = single(letter) else { return 0 }
+    let face = text.font.Face.from_bytes(bytes) catch { text.font.Error { .. } => return 0 }
+    if face.glyph_id(code) is .Some(id) { id.to_u32().to_u64() } else { 0 }
+}
+
+/// Writes the font, if anything uses it.
+fn Letters.write(l: Letters, mut f: File) -> Option<u64> {
+    if l.texts.is_empty() { return .None }
+    let name = "BLOODP+JetBrainsMono-${if l.bold { "Bold" } else { "Regular" }}"
+    let file = f.stream("/Length1 ${l.bytes.len()}", l.bytes)
+    let descriptor = f.add("<< /Type /FontDescriptor /FontName /${name} /Flags 5 /FontBBox [-200 -300 1200 1020] /ItalicAngle 0 /Ascent 1020 /Descent -300 /CapHeight 730 /StemV ${if l.bold { 120u64 } else { 80 }} /FontFile2 ${file} 0 R >>")
+
+    let glyphs = std.bytes.Bytes.new()
+    glyphs.push_u16_be(0)
+    let widths = ""
+    for i in 0..l.texts.len() {
+        glyphs.push_u16_be(l.glyphs[i].to_u16())
+        let cells = std.text.str_width(l.texts[i])
+        if cells != 1 { widths.push("${i + 1} [${cells * 600}] ") }
+    }
+    let map = f.stream("", glyphs.view_of())
+    let inner = f.add("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /${name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor ${descriptor} 0 R /DW 600 /W [${widths}] /CIDToGIDMap ${map} 0 R >>")
+
+    let names = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+    let i: u64 = 0
+    while i < l.texts.len() {
+        // The standard allows 100 at a time.
+        let end = std.num.min(i + 100, l.texts.len())
+        names.push("${end - i} beginbfchar\n")
+        for j in i..end { names.push("<${hex(j + 1)}> <${utf16(l.texts[j])}>\n") }
+        names.push("endbfchar\n")
+        i = end
+    }
+    names.push("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    let unicode = f.stream("", std.bytes.of_str(names))
+    .Some(f.add("<< /Type /Font /Subtype /Type0 /BaseFont /${name} /Encoding /Identity-H /DescendantFonts [${inner} 0 R] /ToUnicode ${unicode} 0 R >>"))
+}
+
+// --- Letters from other fonts -------------------------------------------------------------------
+
+/// Draws one letter from another font as a shape.
+priv struct Shape { out: str, x: f64, y: f64, scale: f64, last_x: f64, last_y: f64 }
+
+priv fn Shape.point(s: Shape, x: f64, y: f64) -> str { "${bloodpoint.font.number(s.x + x * s.scale)} ${bloodpoint.font.number(s.y + y * s.scale)}" }
+
+impl text.font.OutlineSink for Shape {
+    fn move_to(mut sink: Shape, x: f32, y: f32) {
+        sink.last_x = x.to_f64()
+        sink.last_y = y.to_f64()
+        sink.out.push("${sink.point(sink.last_x, sink.last_y)} m\n")
+    }
+    fn line_to(mut sink: Shape, x: f32, y: f32) {
+        sink.last_x = x.to_f64()
+        sink.last_y = y.to_f64()
+        sink.out.push("${sink.point(sink.last_x, sink.last_y)} l\n")
+    }
+    fn quad_to(mut sink: Shape, cx: f32, cy: f32, x: f32, y: f32) {
+        // PDFs only have the other kind of curve.
+        let (ax, ay, bx, by) = (cx.to_f64(), cy.to_f64(), x.to_f64(), y.to_f64())
+        let first = sink.point(sink.last_x + (ax - sink.last_x) * 2.0 / 3.0, sink.last_y + (ay - sink.last_y) * 2.0 / 3.0)
+        let second = sink.point(bx + (ax - bx) * 2.0 / 3.0, by + (ay - by) * 2.0 / 3.0)
+        sink.out.push("${first} ${second} ${sink.point(bx, by)} c\n")
+        sink.last_x = bx
+        sink.last_y = by
+    }
+    fn cubic_to(mut sink: Shape, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        sink.last_x = x.to_f64()
+        sink.last_y = y.to_f64()
+        sink.out.push("${sink.point(c1x.to_f64(), c1y.to_f64())} ${sink.point(c2x.to_f64(), c2y.to_f64())} ${sink.point(sink.last_x, sink.last_y)} c\n")
+    }
+    fn close(mut sink: Shape) { sink.out.push("h\n") }
+}
+
+/// A letter that isn't in the built-in font, from the first of the computer's fonts that has it.
+enum Borrowed { Shape(str), Picture(Vec<u8>), Nothing }
+
+/// `x` and `y` are where the letter stands, and `width` is how much room it has.
+fn borrow(fonts: [Vec<u8>], letter: str, x: f64, y: f64, size: f64, width: f64) -> Borrowed {
+    // Of several joined emoji, only the first can be found this way.
+    let code = single(letter) ?? std.text.decode_char(letter, 0).c
+    for bytes in fonts {
+        let face = text.font.Face.from_bytes(bytes) catch { text.font.Error { .. } => continue }
+        let .Some(glyph) = face.glyph_id(code) else { continue }
+        if glyph.to_u32() == 0 { continue }
+        if picture_in(face, glyph.to_u32().to_u64()) is .Some(png) { return .Picture(png) }
+        let units = std.num.max(face.metrics().units_per_em, 1).to_f64()
+        let wide = face.advance_width(glyph).to_f64() / units * size
+        // Letters of another font can be too wide for our cells.
+        let fit = if wide > width { width / wide } else { 1.0 }
+        let shape = Shape { out: "", x: x + (width - wide * fit) / 2.0, y, scale: size * fit / units, last_x: 0.0, last_y: 0.0 }
+        let scratch = text.font.Scratch.new()
+        face.outline_into(glyph, mut scratch, mut shape) catch { text.font.Error { .. } => continue }
+        if !shape.out.is_empty() { return .Shape(shape.out) }
+    }
+    .Nothing
+}
+
+/// The PNG of an emoji in a font that has pictures (Apple's `sbix` table).
+priv fn picture_in(face: text.font.Face, glyph: u64) -> Option<Vec<u8>> {
+    let .Some(table) = face.table_bytes(text.font.Tag.from_bytes(['s', 'b', 'i', 'x'])) else { return .None }
+    let strikes = number_at(table, 4)
+    if strikes == 0 || strikes > 64 { return .None }
+    // The last one that is large enough for a slide.
+    for i in 0..strikes {
+        let strike = number_at(table, 8 + i * 4)
+        if number_at(table, strike) / 65536 < 96 && i + 1 < strikes { continue }
+        let (start, end) = (number_at(table, strike + 4 + glyph * 4), number_at(table, strike + 8 + glyph * 4))
+        if end <= start + 8 || strike + end > table.len() { return .None }
+        let from = strike + start
+        if table[from + 4] != 'p' || table[from + 5] != 'n' || table[from + 6] != 'g' { return .None }
+        return .Some(table[from + 8..strike + end].to_vec())
+    }
+    .None
+}
+
+priv fn number_at(bytes: [u8], at: u64) -> u64 {
+    if at + 4 > bytes.len() { return 0 }
+    bytes[at].to_u64() * 16777216 + bytes[at + 1].to_u64() * 65536 + bytes[at + 2].to_u64() * 256 + bytes[at + 3].to_u64()
+}

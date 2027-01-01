@@ -1,0 +1,211 @@
+/// Turns the text in an SVG into shapes, because the SVG package only draws shapes.
+namespace bloodpoint.diagram
+
+@derive(Copy, Eq, Show)
+priv enum Anchor { Start, Middle, End }
+
+/// How text looks at some depth of the file.
+@derive(Copy)
+priv struct Words {
+    look: bloodpoint.font.Look
+    anchor: Anchor = .Start
+    centered: bool = false
+    /// In a `<text>`.
+    inside: bool = false
+    /// Lines are dashed like `Writer.patterns` at this index says. 0 is whole.
+    dash: u64 = 0
+    offset: f64 = 0.0
+    /// This element was written already, and its end is the end of a group.
+    replaced: bool = false
+}
+
+/// A piece of text that waits until we know how wide the rest of its line is.
+priv struct Piece { part: u64, text: str, look: bloodpoint.font.Look, before: f64, y: f64 }
+
+priv struct Writer {
+    parts: Vec<str>
+    pieces: Vec<Piece>
+    x: f64
+    y: f64
+    /// Where the next piece moves from the end of the last one.
+    shift: f64
+    anchor: Anchor
+    centered: bool
+    missing: str
+    patterns: Vec<str>
+}
+
+/// The SVG with shapes for its text, and the letters that the built-in font doesn't have.
+pub fn with_shapes(svg: str, pen: bloodpoint.font.Pen) -> (str, str) fails { xml.Error } {
+    let w = Writer { parts: [], pieces: [], x: 0.0, y: 0.0, shift: 0.0, anchor: .Start, centered: false, missing: "", patterns: [""] }
+    let stack: Vec<Words> = [Words { look: bloodpoint.font.Look { size: 16.0 } }]
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(svg))
+    scanner.finish()
+    loop {
+        let .Token { token } = scanner.next()? else { break }
+        let bytes = scanner.buffer()
+        let raw = std.text.from_utf8_lossy(bytes[token.start..token.end])
+        let current = stack[stack.len() - 1]
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                let name = std.text.from_utf8_lossy(token.local(bytes))
+                let next = current
+                next.replaced = false
+                let attributes: Vec<(str, str)> = []
+                let all = token.attrs(bytes)
+                while all.next(bytes) is .Some(a) {
+                    attributes.push((std.text.from_utf8_lossy(bytes[a.name_start..a.name_end]), xml.decode(bytes[a.value_start..a.value_end])))
+                }
+                for rule in rules(attributes) {
+                    if rule.0 == "stroke-dasharray" {
+                        w.patterns.push(if rule.1 == "none" { "" } else { rule.1.clone() })
+                        next.dash = w.patterns.len() - 1
+                    }
+                    if rule.0 == "stroke-dashoffset" { next.offset = length(rule.1, 16.0) ?? 0.0 }
+                }
+                for (key, value) in rules(attributes) { next.set(key, value) }
+                let words = name == "text" || name == "tspan" && current.inside
+                if words {
+                    if name == "text" { w.finish(pen) }
+                    next.inside = true
+                    w.start(attributes, next, name == "text", pen)
+                    let kept = "<g"
+                    for (key, value) in attributes {
+                        if (["x", "y", "dx", "dy", "rotate", "textLength", "lengthAdjust"].any { known => known == key }) { continue }
+                        kept.push(" ${key}=\"${attribute(value)}\"")
+                    }
+                    w.parts.push("${kept}${if token.kind == .EmptyTag { "/>" } else { ">" }}")
+                } else if !current.inside {
+                    let dashes: Option<str> = if w.patterns[next.dash].is_empty() { .None } else { dashed_shape(name, attributes, w.patterns[next.dash], next.offset) }
+                    if dashes is .Some(shape) {
+                        w.parts.push(shape)
+                        if token.kind == .StartTag { w.parts.push("<g>") }
+                        next.replaced = true
+                    } else { w.parts.push(raw) }
+                }
+                if token.kind == .StartTag { stack.push(next) }
+            }
+            .EndTag => {
+                let name = std.text.from_utf8_lossy(token.local(bytes))
+                if name == "text" { w.finish(pen) }
+                if name == "text" || name == "tspan" && current.inside || current.replaced { w.parts.push("</g>") } else if !current.inside { w.parts.push(raw) }
+                if stack.len() > 1 { stack.truncate(stack.len() - 1) }
+            }
+            .Text | .Cdata => {
+                if !current.inside {
+                    w.parts.push(raw)
+                    continue
+                }
+                let content = if token.kind == .Text { xml.decode(token.content(bytes)) } else { std.text.from_utf8_lossy(token.content(bytes)) }
+                w.add(content, current.look)
+            }
+            _ => { if !current.inside { w.parts.push(raw) } }
+        }
+    }
+    w.finish(pen)
+    let Writer { parts, missing, .. } = w
+    (std.text.join(parts, ""), missing)
+}
+
+priv fn Writer.start(mut w: Writer, attributes: [(str, str)], words: Words, whole: bool, pen: bloodpoint.font.Pen) {
+    if whole {
+        w.x = 0.0
+        w.y = 0.0
+    }
+    for (key, value) in attributes {
+        // More than one number places each letter. The first is close enough.
+        let first = value.replace(",", " ").trim().split(" ")[0].clone()
+        let n = length(first, words.look.size) ?? 0.0
+        match key {
+            "x" => {
+                w.finish(pen)
+                w.x = n
+            }
+            "y" => { w.y = n }
+            "dx" => { w.shift += n }
+            "dy" => { w.y += n }
+            _ => {}
+        }
+    }
+    if w.pieces.is_empty() { w.anchor = words.anchor }
+    w.centered = words.centered
+}
+
+/// Adds text to the current line. Like in HTML, any amount of space is one space.
+priv fn Writer.add(mut w: Writer, content: str, look: bloodpoint.font.Look) {
+    let text = ""
+    let space = w.pieces.is_empty() || w.pieces[w.pieces.len() - 1].text.ends_with(" ")
+    for word in content.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") {
+        if word.is_empty() {
+            if !space { text.push(" ") }
+            space = true
+            continue
+        }
+        if !text.is_empty() && !space { text.push(" ") }
+        text.push(word)
+        space = false
+    }
+    if text.is_empty() { return }
+    // Letters stand on the line, or have their middle on it.
+    let y = if w.centered { w.y + look.size * 0.35 } else { w.y }
+    w.parts.push("")
+    w.pieces.push(Piece { part: w.parts.len() - 1, text, look, before: w.shift, y })
+    w.shift = 0.0
+}
+
+/// Draws the line, now that its width is known.
+priv fn Writer.finish(mut w: Writer, pen: bloodpoint.font.Pen) {
+    let pieces = std.mem.replace(mut w.pieces, [])
+    w.shift = 0.0
+    if pieces.is_empty() { return }
+    let last = pieces.len() - 1
+    pieces[last].text = pieces[last].text.trim_end().clone()
+    let wide = 0.0
+    for p in pieces { wide += p.before + width_of(p) }
+    let x = w.x - match w.anchor { .Start => 0.0, .Middle => wide / 2.0, .End => wide }
+    for p in pieces {
+        x += p.before
+        let drawn = pen.outline(p.text, x, p.y, p.look)
+        w.parts[p.part] = "<path d=\"${drawn.path}\"/>"
+        w.missing.push(drawn.missing)
+        x += width_of(p)
+    }
+}
+
+priv fn width_of(p: Piece) -> f64 { std.text.str_width(p.text).to_f64() * p.look.size * bloodpoint.font.WIDTH }
+
+/// All attributes, with what is in `style` as attributes of its own. Those count more, so they are last.
+priv fn rules(attributes: [(str, str)]) -> Vec<(str, str)> {
+    let out = attributes.to_vec()
+    for (key, value) in attributes {
+        if key != "style" { continue }
+        for rule in value.split(";") {
+            let at = rule.find(":") catch { std.NotFound { .. } => continue }
+            out.push((rule[0..at].trim().clone(), rule[at + 1..].trim().clone()))
+        }
+    }
+    out
+}
+
+priv fn Words.set(mut w: Words, key: str, value: str) {
+    match key {
+        "font-size" => { w.look.size = length(value, w.look.size) ?? w.look.size }
+        "font-weight" => { w.look.bold = ["bold", "bolder", "600", "700", "800", "900"].any { known => known == value } }
+        "font-style" => { w.look.slanted = value == "italic" || value == "oblique" }
+        "text-anchor" => { w.anchor = if value == "middle" { .Middle } else if value == "end" { .End } else { .Start } }
+        "dominant-baseline" | "alignment-baseline" => { w.centered = value == "central" || value == "middle" }
+        _ => {}
+    }
+}
+
+/// A size in pixels. `em` is the size of the text around it.
+priv fn length(text: str, em: f64) -> Option<f64> {
+    let units: [(str, f64); 5] = [("px", 1.0), ("pt", 4.0 / 3.0), ("rem", 16.0), ("em", em), ("%", em / 100.0)]
+    for (unit, scale) in units {
+        if !text.ends_with(unit) { continue }
+        let n = std.num.parse_f64(text[0..text.len() - unit.len()]) catch { std.Malformed { .. } => return .None }
+        return .Some(n * scale)
+    }
+    .Some(std.num.parse_f64(text) catch { std.Malformed { .. } => return .None })
+}

@@ -1,0 +1,162 @@
+/// The command line.
+namespace bloodpoint.app
+
+pub const VERSION: str = "1.0.0"
+
+@derive(Eq, Show)
+pub enum Action {
+    Present(str)
+    /// Follows another window that shows the same deck, with the speaker notes.
+    Notes(str)
+    /// The presenter's own window: this slide, the next one, the notes and the time.
+    Presenter(str)
+    /// Looks for problems without presenting.
+    Check(str)
+    /// Writes the deck to a file that anyone can open.
+    ExportHtml(str)
+    ExportPdf(str)
+    ListThemes
+    Version
+    Help
+}
+
+@derive(Eq, Show)
+pub struct Args {
+    action: Action = .Help
+    theme: Option<str> = .None
+    config: Option<str> = .None
+    protocol: Option<str> = .None
+    /// Where an export goes. The default is next to the deck.
+    output: Option<str> = .None
+    /// Whether to leave out what only helps while writing, such as reloading.
+    presenting: bool = false
+    run_code: bool = false
+    replace_code: bool = false
+    publish_notes: bool = false
+    check_overflow: bool = false
+    check_code: bool = false
+    transition: Option<str> = .None
+    /// Let a phone control the talk, and at which address of this computer.
+    remote: bool = false
+    remote_address: Option<str> = .None
+    /// The screen that slides have to fit on.
+    size: bloodpoint.core.Size = bloodpoint.core.Size { width: 80, height: 24 }
+}
+
+pub struct BadArgs { why: str }
+
+pub const HELP: str = "Bloodpoint shows slides in your terminal, from a Markdown file.
+
+Usage: bloodpoint [options] deck.md
+
+  -x, --enable-snippet-execution           Let +exec code run when you press Ctrl+E
+  -X, --enable-snippet-execution-replace   Let +exec_replace and +image code run by itself
+  -t, --theme NAME                         Use a theme, even if the deck chooses another
+      --transition NAME                    What happens between slides: blood_curtain, fade, slide_horizontal,
+                                           collapse_horizontal or none
+  -p, --present                            Don't reload when the deck changes
+  -P, --publish-speaker-notes              Share your place with a speaker notes window
+  -l, --listen-speaker-notes               Show the speaker notes, and follow the other window
+      --presenter                          Show this slide, the next, your notes and the time
+      --remote                             Let a phone on the same network control the talk, with a code to scan
+      --remote-address IP                  The address of this computer to use for that
+      --check                              Look for problems in the deck, and for slides that don't fit
+      --size 80x24                         The screen that --check uses
+      --image-protocol NAME                auto, kitty-local, kitty-remote, iterm2, sixel or ascii-blocks
+      --validate-overflows                 Refuse slides that don't fit on the screen
+      --validate-snippets                  Check that +validate code runs
+  -E, --export-html                        Write the slides to an HTML file instead of showing them
+  -e, --export-pdf                         Write the slides to a PDF file instead of showing them
+  -o, --output FILE                        Where to write it
+  -c, --config-file FILE                   Read the settings from this file
+      --list-themes                        List the themes
+  -V, --version                            Show the version
+  -h, --help                               Show this help
+
+Code in a deck never runs unless you allow it with -x or -X. Only do that for decks you trust.
+Press ? while presenting to see all the keys.
+"
+
+pub fn Args.parse(words: [str]) -> Args fails { BadArgs } {
+    let args = Args {}
+    let deck: Option<str> = .None
+    let notes = false
+    let html = false
+    let pdf = false
+    let presenter = false
+    let check = false
+    let i: u64 = 0
+    while i < words.len() {
+        let word = words[i].clone()
+        i += 1
+        let (name, inline) = split_option(word)
+        // The word after an option that needs a value.
+        let next: Option<str> = if inline.is_some() { inline } else if i < words.len() { .Some(words[i].clone()) } else { .None }
+        let takes_value = true
+        match name {
+            "-t" | "--theme" => { args.theme = next.clone() }
+            "-c" | "--config-file" => { args.config = next.clone() }
+            "-o" | "--output" => { args.output = next.clone() }
+            "--remote-address" => { args.remote_address = next.clone() }
+            "--transition" => { args.transition = next.clone() }
+            "--size" => { if next is .Some(text) { args.size = read_size(text)? } }
+            "--image-protocol" => { args.protocol = next.clone() }
+            _ => { takes_value = false }
+        }
+        if takes_value {
+            if next.is_none() { fail BadArgs { why: "${name} needs a value" } }
+            if inline.is_none() { i += 1 }
+            continue
+        }
+        match name {
+            "-x" | "--enable-snippet-execution" => { args.run_code = true }
+            "-X" | "--enable-snippet-execution-replace" => { args.replace_code = true }
+            "-xX" | "-Xx" => {
+                args.run_code = true
+                args.replace_code = true
+            }
+            "-p" | "--present" => { args.presenting = true }
+            "-P" | "--publish-speaker-notes" => { args.publish_notes = true }
+            "-l" | "--listen-speaker-notes" => { notes = true }
+            "-E" | "--export-html" => { html = true }
+            "-e" | "--export-pdf" => { pdf = true }
+            "--presenter" => { presenter = true }
+            "--remote" => { args.remote = true }
+            "--check" => { check = true }
+            "--validate-overflows" => { args.check_overflow = true }
+            "--validate-snippets" => { args.check_code = true }
+            "--list-themes" => return Args { action: .ListThemes },
+            "-V" | "--version" => return Args { action: .Version },
+            "-h" | "--help" => return Args { action: .Help },
+            _ => {
+                if name.starts_with("-") { fail BadArgs { why: "unknown option ${name}" } }
+                if deck.is_some() { fail BadArgs { why: "only one deck can be opened at a time" } }
+                deck = .Some(word)
+            }
+        }
+    }
+    if deck is .Some(path) {
+        args.action = if html { .ExportHtml(path.clone()) } else if pdf { .ExportPdf(path.clone()) } else if check { .Check(path.clone()) } else if presenter { .Presenter(path.clone()) } else if notes { .Notes(path.clone()) } else { .Present(path.clone()) }
+    }
+    if args.remote_address.is_some() { args.remote = true }
+    if args.output.is_some() && !html && !pdf { fail BadArgs { why: "-o only works together with -E or -e" } }
+    if html && pdf { fail BadArgs { why: "use -E or -e, not both" } }
+    args
+}
+
+priv fn read_size(text: str) -> bloodpoint.core.Size fails { BadArgs } {
+    let parts = text.split("x")
+    if parts.len() == 2 {
+        let width = std.text.parse_u64(parts[0]) ?? 0
+        let height = std.text.parse_u64(parts[1]) ?? 0
+        if width > 0 && height > 0 && width <= 1000 && height <= 1000 { return bloodpoint.core.Size { width, height } }
+    }
+    fail BadArgs { why: "--size needs columns and rows, such as 80x24" }
+}
+
+/// Splits `--name=value`.
+priv fn split_option(word: str) -> (str, Option<str>) {
+    if !word.starts_with("--") { return (word.clone(), .None) }
+    let at = word.find("=") catch { std.NotFound { .. } => return (word.clone(), .None) }
+    (word[0..at].clone(), .Some(word[at + 1..].clone()))
+}

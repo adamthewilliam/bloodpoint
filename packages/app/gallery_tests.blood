@@ -1,0 +1,59 @@
+namespace bloodpoint.app
+
+priv fn moment(width: u64, ms: u64) -> Moment {
+    Moment { picture: bloodpoint.term.Picture { width, height: 1, pixels: [] }, delay_ns: ms * 1_000_000 }
+}
+
+test "a gif moves with the clock and starts over" {
+    let g = Gallery.new(1000)
+    g.reels.push(.Some(Reel { moments: [moment(1, 100), moment(2, 50), moment(3, 200)], total_ns: 350_000_000 }))
+    let ms = [(0u64, 0u64, 100u64), (99, 0, 1), (100, 1, 50), (149, 1, 1), (150, 2, 200), (349, 2, 1), (350, 0, 100), (3500 + 120, 1, 30)]
+    for (at, which, left) in ms { assert g.moment(0, 1000 + at * 1_000_000) == (which, .Some(left * 1_000_000)) }
+}
+
+test "still and broken pictures don't move" {
+    let g = Gallery.new(0)
+    g.reels.push(.Some(Reel { moments: [moment(1, 0)], total_ns: 0 }))
+    g.reels.push(.None)
+    assert g.moment(0, 999) == (0, .None) && g.moment(1, 999) == (0, .None) && g.moment(7, 999) == (0, .None)
+}
+
+test "broken and enormous pictures are refused, not crashed on" (seed: u64, mut random: std.Tape) {
+    let huge = image.png_encode(image.Image { w: 1, h: 1, pixels: [1, 2, 3, 4] })?
+    // The size in the header, made larger than any picture should be.
+    for i in 16..20u64 { huge[i] = 127 }
+    assert (try read_reel(huge)) is .Err(_)
+    let small = image.png_encode(image.Image { w: 2, h: 2, pixels: Vec.filled(16, 9u8) })?
+    for _ in 0..1 + random.pick(6) { small[random.pick(small.len())] = random.pick(256).to_u8() }
+    let _ = try read_reel(small)
+    let gif = image.gif_encode(image.Image { w: 2, h: 2, pixels: Vec.filled(16, 255u8) })?
+    for _ in 0..1 + random.pick(6) { gif[random.pick(gif.len())] = random.pick(256).to_u8() }
+    let _ = try read_reel(gif)
+}
+
+test "drawings get more pixels when they are shown larger, and photos don't" {
+    let drawn = bloodpoint.diagram.svg_picture(std.bytes.of_str("<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'><rect width='20' height='20' fill='red'/></svg>"))?
+    let g = Gallery.new(0)
+    for shapes in [drawn.shapes.clone(), ""] {
+        g.reels.push(.Some(read_reel(drawn.png)?))
+        g.shapes.push(shapes.clone())
+    }
+    let .Some(stored) = g.picture(0, 0) else { std.test.fail_msg("no picture"); return }
+    let screen = bloodpoint.core.Screen { size: bloodpoint.core.Size { width: 100, height: 50 }, pixel_width: 1000, pixel_height: 1000 }
+    for columns in [1u64, 20, 33, 100] {
+        let at = bloodpoint.core.Placement { row: 0, column: 0, rows: columns / 4 + 1, columns, z_index: 0 - 2 }
+        let .Some(sharp) = g.sharp(bloodpoint.core.Shown { image: 0, at }, 0, screen) else { std.test.fail_msg("no picture"); return }
+        // Enough pixels for where it is shown, without changing its shape.
+        assert sharp.width >= columns * 10 && sharp.width % stored.width == 0 && sharp.width * stored.height == sharp.height * stored.width
+        assert sharp.pixels.len() == sharp.width * sharp.height * 4
+        // The edge between red and nothing is where it was.
+        let middle = sharp.height / 2 * sharp.width
+        assert sharp.pixels[(middle + sharp.width / 2 - 1) * 4 + 3] == 255 && sharp.pixels[(middle + sharp.width / 2 + 1) * 4 + 3] == 0
+        let .Some(photo) = g.sharp(bloodpoint.core.Shown { image: 1, at }, 0, screen) else { std.test.fail_msg("no picture"); return }
+        assert photo.width == stored.width
+    }
+    // Shown again at a size it already had, nothing new is drawn.
+    let before = g.redrawn.len()
+    let _ = g.sharp(bloodpoint.core.Shown { image: 0, at: bloodpoint.core.Placement { row: 0, column: 0, rows: 9, columns: 33, z_index: 0 } }, 0, screen)
+    assert g.redrawn.len() == before
+}

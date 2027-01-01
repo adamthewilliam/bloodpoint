@@ -1,0 +1,201 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Compares pages with the terminal, and tries every way to move through them</title>
+<script src="../../build/browser/names.js"></script>
+<body>
+<script>
+"use strict";
+const problems = [];
+let frames = 0;
+let same = 0;
+const wait = ms => new Promise(done => setTimeout(done, ms));
+const load = src => new Promise(done => {
+  const script = document.createElement("script");
+  script.src = src;
+  script.onload = done;
+  document.head.append(script);
+});
+
+async function open(name, width, height, hash = "") {
+  const frame = document.createElement("iframe");
+  frame.style = `width:${width}px;height:${height}px;border:0`;
+  frame.src = `../../build/browser/${name}.html${hash}`;
+  const loaded = new Promise(done => (frame.onload = done));
+  document.body.append(frame);
+  await loaded;
+  return frame;
+}
+
+const hex = color => {
+  if (!color) return "";
+  const [r, g, b] = color.match(/\d+/g).map(Number);
+  return "#" + [r, g, b].map(n => n.toString(16).padStart(2, "0")).join("");
+};
+
+// Reads the grid back from what the page really put on the screen.
+function read(page, columns, rows) {
+  const stage = page.getElementById("stage");
+  const w = parseFloat(stage.style.width) / columns;
+  const grid = Array.from({ length: rows }, () => Array(columns).fill("·"));
+  for (const span of stage.querySelectorAll("span")) {
+    const s = span.style;
+    const x = Math.round(parseFloat(s.left) / w);
+    const y = Math.round(parseFloat(s.top) / w / 2);
+    const width = Math.round(parseFloat(s.width) / w);
+    const size = Math.round(parseFloat(s.height) / w / 2);
+    const look =
+      hex(s.color) + hex(s.background || s.backgroundColor) + (s.fontWeight === "bold" ? "b" : "") + (s.fontStyle === "italic" ? "i" : "") +
+      (s.textDecorationLine.includes("underline") ? "u" : "") + (s.textDecorationLine.includes("line-through") ? "s" : "") + (size > 1 ? size : "");
+    const plain = /^[\x20-\x7e]*$/.test(span.textContent) && size === 1;
+    const blank = "·" + hex(s.background || s.backgroundColor);
+    const lined = Boolean(s.textDecorationLine);
+    if (plain) {
+      for (let i = 0; i < width; i++) {
+        const c = span.textContent[i] || " ";
+        grid[y][x + i] = c === " " && !lined ? blank : c + look;
+      }
+    } else {
+      grid[y][x] = span.textContent + look;
+      for (let i = 1; i < width; i++) grid[y][x + i] = look;
+    }
+  }
+  return grid.map(row => row.join("|"));
+}
+
+const press = (page, key, more = {}) => page.defaultView.dispatchEvent(new page.defaultView.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...more }));
+
+async function compare(name) {
+  await load(`../../build/browser/${name}.js`);
+  for (const [width, height] of [[1600, 900], [1000, 800], [390, 844]]) {
+    const frame = await open(name, width, height);
+    const page = frame.contentDocument;
+    const deck = JSON.parse(page.getElementById("deck").textContent);
+    const stage = page.getElementById("stage");
+    const total = deck.shapes[0].slides.reduce((n, s) => n + s.length, 0);
+    const box = stage.getBoundingClientRect();
+    if (box.width > width + 0.1 || box.height > height + 0.1 || box.width < width * 0.75 && box.height < height * 0.75) problems.push(`${name}: ${box.width}x${box.height} in ${width}x${height}`);
+    const shape = deck.shapes.find(s => Math.abs(box.width / s.columns - box.height / s.rows / 2) < 0.01);
+    const wanted = want[name][`${shape.columns}x${shape.rows}`];
+    for (let i = 0; i < total; i++) {
+      const [slide, step] = (page.location.hash.slice(1) + ".0").split(".").map(Number);
+      const got = read(page, shape.columns, shape.rows);
+      const expected = wanted[slide - 1][step];
+      const wrong = got.findIndex((row, y) => row !== expected[y]);
+      frames++;
+      if (wrong < 0) same++;
+      else if (problems.length < 20) problems.push(`${name} ${width}x${height} slide ${slide} step ${step} row ${wrong}\n  got  ${got[wrong]}\n  want ${expected[wrong]}`);
+      const before = page.location.hash;
+      press(page, "ArrowRight");
+      if (i + 1 < total && page.location.hash === before) problems.push(`${name}: stuck on ${before}`);
+    }
+    frame.remove();
+  }
+}
+
+const check = (what, ok) => ok || problems.push(what);
+
+async function behavior() {
+  const frame = await open("launch", 1600, 900, "#2.1");
+  const page = frame.contentDocument;
+  const at = () => page.location.hash;
+  const last = JSON.parse(page.getElementById("deck").textContent).titles.length;
+  check("a link to a step opens it", at() === "#2.1");
+  for (const [keys, place] of [["h", "#2"], ["l", "#2.1"], ["n", "#3"], ["p", "#2"], ["s", "#2.1"], ["G", `#${last}`], ["l", `#${last}`], ["gg", "#1"], ["h", "#1"], ["3G", "#3"], ["99G", "#3"], [" ", "#3.1"]]) {
+    for (const key of keys) press(page, key);
+    check(`${keys} goes to ${place}, not ${at()}`, at() === place);
+  }
+  press(page, "?");
+  check("? opens the keys", page.getElementById("keys").open);
+  press(page, "l");
+  check("keys wait while a box is open", at() === "#3.1");
+  press(page, "?");
+  check("? closes the keys", !page.getElementById("keys").open);
+  press(page, "p", { ctrlKey: true });
+  check("Ctrl+P lists the slides", page.querySelectorAll("#slides li").length === last);
+  page.querySelectorAll("#slides a")[1].click();
+  await wait(50);
+  check("a listed slide opens", at() === "#2" && !page.getElementById("slides").open);
+  const tap = (x, to = x, y = 400) => {
+    for (const [type, clientX] of [["pointerdown", x], ["pointerup", to]]) {
+      page.body.dispatchEvent(new page.defaultView.PointerEvent(type, { clientX, clientY: y, isPrimary: true, bubbles: true }));
+    }
+  };
+  tap(1000);
+  check("a tap goes on", at() === "#2.1");
+  tap(100);
+  check("a tap on the left goes back", at() === "#2");
+  tap(1000, 700);
+  check("a swipe to the left goes on", at() === "#2.1");
+  tap(200, 500);
+  check("a swipe to the right goes back", at() === "#2");
+  check("screen readers get the slide", page.getElementById("reader").textContent.includes("Press a key"));
+  check("the picture of the slide is hidden from them", page.getElementById("stage").getAttribute("aria-hidden") === "true");
+  check("speaker notes stay out of the page", !page.documentElement.innerHTML.includes("Let them see"));
+  frame.style.width = "390px";
+  await wait(100);
+  check("a turned phone gets another shape", page.getElementById("stage").getBoundingClientRect().width <= 390);
+  frame.remove();
+}
+
+// The curtain starts and ends on exactly the slides, and leaves nothing behind.
+async function curtain() {
+  const frame = await open("curtain", 1600, 900);
+  const page = frame.contentDocument;
+  const shape = JSON.parse(page.getElementById("deck").textContent).shapes[0];
+  const seen = () => read(page, shape.columns, shape.rows).join();
+  const wanted = slide => want.launch[`${shape.columns}x${shape.rows}`][slide][0].join();
+  check("the curtain starts from the slide", seen() === wanted(0));
+  const before = page.getElementById("stage").innerHTML;
+  // Some computers ask for less motion, and then there would be no curtain to look at.
+  frame.contentWindow.matchMedia = () => ({ matches: false });
+  press(page, "ArrowRight");
+  check("the old slide is still there when it starts", page.querySelector(".over .stage")?.innerHTML === before);
+  check("the new slide waits behind it", seen() === wanted(1));
+  // Looks until there is enough blood, so that a slow computer doesn't miss it.
+  let most = 0;
+  for (let canvas; most < 1 / 20 && (canvas = page.querySelector("canvas")); await wait(20)) {
+    const dots = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
+    let red = 0;
+    for (let i = 0; i < dots.length; i += 4) if (dots[i] > 80 && dots[i + 1] < 40 && dots[i + 3] > 200) red++;
+    most = Math.max(most, red / (dots.length / 4));
+  }
+  check("there is blood", most >= 1 / 20);
+  await wait(1500);
+  check("nothing of the curtain is left", !page.querySelector(".over") && !page.getElementById("stage").style.cssText.includes("transform") && seen() === wanted(1));
+  // Pressing on ends it early.
+  press(page, "ArrowLeft");
+  await wait(100);
+  press(page, "ArrowRight");
+  press(page, "n");
+  check("keys end the curtain", !page.querySelector(".over") && page.location.hash === "#3");
+  frame.contentWindow.matchMedia = () => ({ matches: true });
+  press(page, "ArrowLeft");
+  check("nothing moves for who doesn't want that", page.location.hash.startsWith("#2") && !page.querySelector(".over"));
+  frame.remove();
+}
+
+// A deck that tries to run scripts, open bad links and load things from elsewhere.
+async function attack() {
+  window.attacked = false;
+  const frame = await open("attack", 1600, 900, "#2");
+  const page = frame.contentDocument;
+  await wait(200);
+  check("nothing in a deck can run", !window.attacked && !page.defaultView.attacked);
+  check("markup in a deck is only text", page.getElementById("stage").textContent.includes("<img src=x"));
+  for (const a of page.querySelectorAll("a")) check(`${a.href} is a safe link`, /^(https?|mailto|file):/.test(a.href));
+  check("there is no other script", page.querySelectorAll("script").length === 2);
+  frame.remove();
+}
+
+addEventListener("load", async () => {
+  try {
+    for (const name of names) await compare(name);
+    await behavior();
+    await curtain();
+    await attack();
+  } catch (e) {
+    problems.push(String(e.stack || e));
+  }
+  await fetch("/result", { method: "POST", body: JSON.stringify({ frames, same, problems }) });
+});
+</script>

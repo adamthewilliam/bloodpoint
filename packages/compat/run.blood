@@ -1,0 +1,249 @@
+/// Runs every saved screen against Bloodpoint and keeps score.
+namespace bloodpoint.compat.run
+
+/// One of the reference program's own test cases.
+@derive(std.Json)
+pub struct Case {
+    name: str
+    markdown: Option<str>
+    theme: str
+    files: std.json.Value
+    options: bloodpoint.core.Options
+    columns: Option<u64>
+    rows: Option<u64>
+    advances: Option<u64>
+    run_async: Option<str>
+    frame: Option<bloodpoint.compat.SavedFrame>
+    error: Option<str>
+}
+
+/// Something that doesn't match yet.
+pub struct Failure { name: str, why: str }
+
+pub struct Report { board: bloodpoint.compat.Board, failures: Vec<Failure>, skipped: Vec<str>, different: u64 }
+
+pub fn run_cases(text: str, mut report: Report) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, pty.PtySys, std.os.Libc } fails { std.json.Bad, bloodpoint.compat.BadReference } {
+    for line in text.lines() {
+        let case = std.json.decode<Case>(line)?
+        if case.markdown.is_none() {
+            report.skipped.push("${case.name}: built from Rust values instead of Markdown")
+            continue
+        }
+        let why = check_case(case)?
+        report.board.cases.add(why.is_none())
+        if why is .Some(reason) { report.failures.push(Failure { name: case.name.clone(), why: reason.clone() }) }
+    }
+}
+
+priv const THEME: str = "dark"
+
+/// Serves the files that come with a test case.
+priv layer Files.Given(files: view Vec<(str, Vec<u8>)>): bloodpoint.core.Files {
+    fn read(path: str) -> Vec<u8> fails { bloodpoint.core.MissingFile } {
+        for (name, bytes) in files { if name == path { return bytes.clone() } }
+        fail bloodpoint.core.MissingFile { path: path.clone() }
+    }
+}
+
+priv fn given_files(case: Case) -> Vec<(str, Vec<u8>)> fails { bloodpoint.compat.BadReference } {
+    let out: Vec<(str, Vec<u8>)> = []
+    let .Object { keys, values } = case.files else { fail bloodpoint.compat.BadReference { why: "files of ${case.name}" } }
+    for i in 0..keys.len() {
+        let name = keys[i].clone()
+        let .Str { value: text } = values[i] else { fail bloodpoint.compat.BadReference { why: "file ${name}" } }
+        out.push((name, std.enc.base64_decode_vec(text, .Standard) catch {
+            _ => fail bloodpoint.compat.BadReference { why: "file ${name}" }
+        }))
+    }
+    out
+}
+
+priv fn draw_case(case: Case, size: bloodpoint.core.Size) -> bloodpoint.core.Frame needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, pty.PtySys, std.os.Libc } fails { bloodpoint.compat.BadReference, bloodpoint.core.DeckError, bloodpoint.core.TooSmall } {
+    let files = given_files(case)?
+    let theme = bloodpoint.core.Tree.parse(case.theme) catch {
+        bloodpoint.core.BadYaml { why, .. } => fail bloodpoint.compat.BadReference { why }
+    }
+    let setup = bloodpoint.core.Setup { options: case.options.clone(), theme }
+    let talk = provide { Files.Given(files) } { bloodpoint.core.Talk.read("deck.md", case.markdown ?? "", setup)? }
+    let states = run_code(mut talk, case.run_async ?? "none")
+    let at = bloodpoint.core.At {}
+    if case.advances is .Some(count) {
+        for _ in 0..count { at = talk.next(at) ?? at }
+    } else {
+        at.step = talk.slides[0].steps() - 1
+    }
+    // Their test grid keeps large text that goes past the last row. A real terminal can't.
+    let tall = bloodpoint.core.Frame.blank(bloodpoint.core.Size { width: size.width, height: size.height + 8 })
+    let screen = bloodpoint.core.Screen.new(size)
+    bloodpoint.core.draw_over(mut tall, talk.slides[at.slide].ops(at.step), talk.assets(states), screen)?
+    let frame = bloodpoint.core.Frame.blank(size)
+    frame.background = tall.background
+    frame.images = tall.images.clone()
+    for i in 0..frame.cells.len() { frame.cells[i] = tall.cells[i].clone() }
+    // These were saved from a simpler grid, which leaves the rest of a wide cell empty.
+    for i in 0..frame.cells.len() {
+        if frame.cells[i].text.is_empty() { frame.cells[i] = bloodpoint.core.Cell { text: " ", style: bloodpoint.core.Style {} } }
+    }
+    frame
+}
+
+/// Runs the code in a talk until it is done. `which` is `all`, `automatic` or `none`.
+priv fn run_code(mut talk: bloodpoint.core.Talk, which: str) -> Vec<bloodpoint.core.RunState> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let runner = bloodpoint.runner.Runner.new(talk.runs.len(), "")
+    let size = bloodpoint.core.Size { width: 80, height: 24 }
+    for i in 0..talk.runs.len() {
+        if which == "all" || which == "automatic" && talk.runs[i].automatic { runner.start(i, talk.runs[i], size) }
+    }
+    while runner.is_busy() {
+        for (run, bytes) in runner.poll(size).images { runner.states[run].image = talk.add_image(bytes.clone()) }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    runner.close()
+}
+
+priv fn check_case(case: Case) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, pty.PtySys, std.os.Libc } fails { bloodpoint.compat.BadReference } {
+    let size = bloodpoint.core.Size { width: case.columns ?? 80, height: case.rows ?? 24 }
+    let want: Option<bloodpoint.core.Frame> = .None
+    if case.frame is .Some(saved) {
+        let frame = saved.to_frame()?
+        size = frame.size
+        want = .Some(frame)
+    }
+    let got = draw_case(case, size) catch {
+        bloodpoint.core.DeckError { line, why, .. } => {
+            return if want.is_none() { .None } else { .Some("refused: ${line}: ${why}") }
+        }
+        bloodpoint.core.TooSmall { why } => return .Some("refused: ${why}")
+        bloodpoint.compat.BadReference { why } => fail bloodpoint.compat.BadReference { why }
+    }
+    let .Some(frame) = want else { return .Some("should be refused: ${case.error ?? ""}") }
+    if bloodpoint.compat.first_difference(got, frame) is .Some(reason) { return .Some(reason.clone()) }
+    // Their tests have no pixel size, so how wide an image gets means nothing. Which row it is on does.
+    let rows = got.images.map { i => i.at.row }
+    let expected = frame.images.map { i => i.at.row }
+    if rows == expected { .None } else { .Some("images on rows ${rows}, want ${expected}") }
+}
+
+pub fn draw_step(talk: bloodpoint.core.Talk, step: bloodpoint.compat.SavedStep, size: bloodpoint.core.Size) -> bloodpoint.core.Frame fails { bloodpoint.core.TooSmall } {
+    let screen = bloodpoint.core.Screen.new(size)
+    let slide = step.slide ?? 0
+    if slide >= talk.slides.len() { return bloodpoint.core.Frame.blank(size) }
+    let over: Vec<bloodpoint.core.Op> = match step.modal ?? "" {
+        "slide_index" => talk.slide_list(0, screen),
+        "key_bindings" => talk.key_list(bloodpoint.core.Keys {}.rows()),
+        _ => [],
+    }
+    talk.draw(bloodpoint.core.At { slide, step: step.step ?? 0 }, screen, over, [])?
+}
+
+pub fn run_deck(path: str, name: str, saved: str, mut report: Report) needs { std.sys.Fs } fails { std.json.Bad, bloodpoint.compat.BadReference, std.sys.IoError, std.Malformed } {
+    let .Some(theme) = bloodpoint.core.builtin_theme(THEME) else { fail bloodpoint.compat.BadReference { why: "no theme" } }
+    let tree = bloodpoint.core.Tree.parse(theme) catch { bloodpoint.core.BadYaml { why, .. } => fail bloodpoint.compat.BadReference { why } }
+    let refused = ""
+    let talk: Option<bloodpoint.core.Talk> = try {
+        provide { bloodpoint.runner.Files.Disk } { .Some(bloodpoint.core.Talk.open(path, bloodpoint.core.Setup { theme: tree })?) }
+    } catch {
+        bloodpoint.core.DeckError { line, why, .. } => {
+            refused = "refused: ${line}: ${why}"
+            .None
+        }
+    }
+    let expected = differences()?
+    for line in saved.lines() {
+        let step = std.json.decode<bloodpoint.compat.SavedStep>(line)?
+        let label = if step.modal is .Some(modal) { "${name}, ${modal}" } else { "${name}, slide ${step.slide ?? 0}, step ${step.step ?? 0}" }
+        let .Some(frame) = step.frame else {
+            report.skipped.push("${label}: the reference program refuses: ${step.error ?? ""}")
+            continue
+        }
+        if (expected.any { prefix => label.starts_with(prefix) }) {
+            report.different += 1
+            continue
+        }
+        let want = frame.to_frame()?
+        let got = bloodpoint.core.Frame.blank(want.size)
+        let problem = refused.clone()
+        if talk is .Some(t) {
+            got = draw_step(t, step, want.size) catch { bloodpoint.core.TooSmall { why } => {
+                problem = why.clone()
+                bloodpoint.core.Frame.blank(want.size)
+            } }
+        }
+        report.board.judge(got, want)
+        if bloodpoint.compat.matches(got, want) { continue }
+        if problem.is_empty() {
+            problem = bloodpoint.compat.first_difference(got, want) ?? "images: got ${got.images}, want ${want.images}"
+        }
+        report.failures.push(Failure { name: label, why: problem })
+    }
+}
+
+priv const BEST: str = "scores.json"
+priv const SIZES: [str; 3] = ["80x24", "120x40", "40x12"]
+
+priv fn run() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, pty.PtySys, std.os.Libc, std.sys.Stdio } fails {
+    std.sys.IoError, std.Malformed, std.json.Bad, bloodpoint.compat.BadReference
+} {
+    let args = std.os.args()
+    let report = Report { board: bloodpoint.compat.Board {}, failures: [], skipped: [], different: 0 }
+    run_cases(std.sys.Fs.read_text("compat/saved/cases.jsonl")?, mut report)?
+    let commands = std.sys.Fs.read_text("compat/saved/commands.txt")?.lines()
+    for command in commands { report.board.commands.add(understands(command)) }
+    let groups: Vec<str> = if args.contains("--holdout") { ["holdout"] } else { ["examples", "decks"] }
+    for group in groups {
+        // Going by deck, not by saved file, so a missing capture is an error and not a smaller total.
+        for entry in std.sys.Fs.list("compat/${group}")? {
+            let file = entry.name.clone()
+            if !file.ends_with(".md") { continue }
+            for size in SIZES {
+                let name = "${group}/${file[0..file.len() - 3]}@${size}"
+                run_deck("compat/${group}/${file}", name, std.sys.Fs.read_text("compat/saved/${name}.jsonl")?, mut report)?
+            }
+        }
+    }
+
+    let out = ""
+    if args.contains("--failures") {
+        for f in report.failures { out.push("\n${f.name}\n${f.why}\n") }
+        for s in report.skipped { out.push("\nskipped ${s}\n") }
+        out.push("\n")
+    }
+    out.push(report.board.report())
+    out.push("${report.failures.len()} failures, ${report.skipped.len()} skipped, ${report.different} different on purpose. See them with: ./check --failures\n")
+    std.sys.Stdio.write_out(out)?
+    if args.contains("--holdout") { return 0 }
+
+    let best = std.json.decode<bloodpoint.compat.Board>(std.sys.Fs.read_text(BEST)?)?
+    let dropped = report.board.drops(best)
+    if !dropped.is_empty() {
+        std.sys.Stdio.write_out("LOWER THAN BEFORE: ${std.text.join(dropped, ", ")}\n")?
+        return 1
+    }
+    if args.contains("--save") { std.sys.write_text(BEST, "${std.json.encode(report.board)}\n")? }
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad, bloodpoint.compat.BadReference } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } { run()? }
+}
+
+priv fn understands(comment: str) -> bool {
+    let text = comment.trim()
+    let inside = text["<!--".len()..text.len() - "-->".len()].trim()
+    let _ = bloodpoint.core.SlideCommand.parse(inside) catch { bloodpoint.core.BadYaml { .. } => return false }
+    true
+}
+
+/// The screens that are meant to be different, from the list in `compat/differences.md`.
+priv fn differences() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    let listing = false
+    for line in std.sys.Fs.read_text("compat/differences.md")?.lines() {
+        if line.starts_with("## ") { listing = line == "## Screens" }
+        if !listing || !line.starts_with("- `") { continue }
+        let rest = line["- `".len()..].clone()
+        let end = rest.find("`") catch { std.NotFound { .. } => continue }
+        out.push(rest[0..end].clone())
+    }
+    out
+}

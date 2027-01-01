@@ -1,0 +1,43 @@
+namespace bloodpoint.app
+
+priv fn refused(words: [str]) -> str {
+    let _ = Args.parse(words) catch { BadArgs { why } => return why }
+    "accepted"
+}
+
+test "arguments select what happens" {
+    assert Args.parse(["talk.md"])?.action == .Present("talk.md")
+    assert Args.parse(["-l", "talk.md"])?.action == .Notes("talk.md")
+    assert Args.parse(["--version"])?.action == .Version
+    assert Args.parse([])?.action == .Help
+    assert refused(["a.md", "b.md"]) == "only one deck can be opened at a time"
+    assert refused(["--nope"]) == "unknown option --nope"
+    assert refused(["-t"]) == "-t needs a value"
+}
+
+test "options take their value from the next word or after an equals sign" {
+    assert Args.parse(["-t", "light", "a.md"])? == Args.parse(["--theme=light", "a.md"])?
+    assert Args.parse(["a.md", "--theme", "light"])?.theme == .Some("light")
+}
+
+test "code only runs when asked" {
+    let plain = Args.parse(["a.md"])?
+    assert !plain.run_code && !plain.replace_code
+    assert Args.parse(["-x", "a.md"])?.run_code && !Args.parse(["-x", "a.md"])?.replace_code
+    assert Args.parse(["-X", "a.md"])?.replace_code && !Args.parse(["-X", "a.md"])?.run_code
+}
+
+test "exports go next to the deck, or where you say" {
+    assert Args.parse(["-E", "a.md"])?.action == .ExportHtml("a.md")
+    assert Args.parse(["-E", "a.md", "-o", "b.html"])?.output == .Some("b.html")
+    assert Args.parse(["-e", "a.md"])?.action == .ExportPdf("a.md")
+    assert refused(["a.md", "-e", "-E"]).contains("not both")
+    assert refused(["a.md", "-o", "b.html"]) == "-o only works together with -E or -e"
+}
+
+test "the presenter window and the check" {
+    assert Args.parse(["--presenter", "a.md"])?.action == .Presenter("a.md")
+    let args = Args.parse(["--check", "a.md", "--size", "100x30"])?
+    assert args.action == .Check("a.md") && args.size == bloodpoint.core.Size { width: 100, height: 30 }
+    for bad in ["100", "0x4", "axb", "9999x9"] { assert refused(["a.md", "--size", bad.clone()]).contains("80x24") }
+}

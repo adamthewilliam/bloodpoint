@@ -1,0 +1,99 @@
+/// The blood curtain: blood runs down over the old slide, and off the new one.
+namespace bloodpoint.core
+
+/// How many rows the longest drip is ahead of the shortest, as a part of the height.
+priv const DRIP: f64 = 0.45
+
+/// The blood covers the slide in this part of the time. It starts to run off before that.
+priv const COVERED: f64 = 0.62
+priv const UNCOVERS: f64 = 0.34
+
+priv const TIP: (f64, f64, f64) = (214.0, 20.0, 36.0)
+priv const BODY: (f64, f64, f64) = (138.0, 6.0, 18.0)
+priv const SHADE: (f64, f64, f64) = (92.0, 2.0, 12.0)
+
+/// For each column how far its drip hangs, from 0 to 1. Drips are round at the end.
+priv fn drips(width: u64, seed: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while out.len() < width {
+        let mixed = std.rand.splitmix_mix(seed + i)
+        let wide = 3 + mixed % 6
+        let long = (mixed / 64 % 1000).to_f64() / 1000.0
+        for x in 0..wide {
+            let side = ((x * 2 + 1).to_f64() / wide.to_f64()) - 1.0
+            out.push(long * (0.45 + 0.55 * std.f64.sqrt(1.0 - side * side)))
+        }
+        i += 1
+    }
+    out
+}
+
+/// Falls slowly at first, and then faster.
+priv fn falls(t: f64) -> f64 {
+    let p = std.num.clamp(t, 0.0, 1.0)
+    p * (0.35 + 0.65 * p)
+}
+
+priv fn blend(a: (f64, f64, f64), b: (f64, f64, f64), part: f64) -> (f64, f64, f64) {
+    let p = std.num.clamp(part, 0.0, 1.0)
+    (a.0 + (b.0 - a.0) * p, a.1 + (b.1 - a.1) * p, a.2 + (b.2 - a.2) * p)
+}
+
+priv const EIGHTHS: [str; 7] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇"]
+
+/// Playing it backwards pulls the blood up again.
+priv fn curtain(from: Frame, to: Frame, step: u64, steps: u64, back: bool, seed: u64) -> Frame {
+    if back { return curtain(to, from, steps - step, steps, false, seed) }
+    let size = from.size
+    let time = step.to_f64() / steps.to_f64()
+    let high = size.height.to_f64()
+    let drip = high * DRIP
+    let ahead = drips(size.width, seed)
+    let behind = drips(size.width, std.rand.splitmix_mix(seed))
+    let out = Frame.blank(size)
+    out.background = if step * 2 < steps { from.background } else { to.background }
+    let front = falls(time / COVERED) * (high + drip) - drip
+    let tail = falls((time - UNCOVERS) / (1.0 - UNCOVERS)) * (high + drip)
+    for column in 0..size.width {
+        // Blood is between these two heights in this column.
+        let bottom = front + ahead[column] * drip
+        let top = std.num.min(tail - behind[column] * drip, bottom)
+        let body = blend(SHADE, BODY, 0.3 + ahead[column])
+        for row in 0..size.height {
+            let at = row * size.width + column
+            let y = row.to_f64()
+            let near = 1.0 - (bottom - y) / (high * 0.35)
+            // Thin parts are darker, and tips catch the light.
+            let (r, g, b) = blend(body, TIP, near)
+            let blood: Color = .Rgb { r: r.to_u8(), g: g.to_u8(), b: b.to_u8() }
+            out.cells[at] = if y + 1.0 <= top { kept(to, at) } else if y >= bottom { kept(from, at) } else if y >= top && y + 1.0 <= bottom {
+                Cell { text: " ", style: Style { bg: .Some(blood) } }
+            } else if y < top {
+                // The end of the blood: its lower part is in this cell, over the new slide.
+                let part = eighths(y + 1.0 - top)
+                if part == 0 { kept(to, at) } else { Cell { text: EIGHTHS[part - 1].clone(), style: Style { fg: .Some(blood), bg: to.background_at(at) } } }
+            } else {
+                // The tip of a drip: the upper part of this cell is blood, so the lower part is drawn.
+                let part = eighths(bottom - y)
+                if part == 0 { kept(from, at) } else if from.background_at(at) is .Some(slide) {
+                    Cell { text: EIGHTHS[7 - part].clone(), style: Style { fg: .Some(slide), bg: .Some(blood) } }
+                } else {
+                    // We don't know the terminal's own background, so this can only be half a cell.
+                    if part < 3 { kept(from, at) } else { Cell { text: "▀", style: Style { fg: .Some(blood) } } }
+                }
+            }
+        }
+    }
+    out.mend()
+    out
+}
+
+/// 0 to 7, for a height between 0 and 1.
+priv fn eighths(part: f64) -> u64 { std.num.min((std.num.clamp(part, 0.0, 1.0) * 8.0).to_u64(), 7) }
+
+priv fn kept(slide: Frame, at: u64) -> Cell {
+    let cell = slide.cells[at].clone()
+    cell.style.bg = slide.background_at(at)
+    cell
+}

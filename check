@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Runs every check Bloodpoint has. Fails if any of them fails, or if any score drops.
+#
+#   ./check              run everything
+#   ./check --failures   only the scores, with every screen that doesn't match
+#   ./check --save       only the scores, and remember them as the ones to beat
+#   ./check --holdout    only the scores for the decks set aside for releases
+set -uo pipefail
+cd "$(dirname "$0")"
+export PATH="$HOME/.blood/bin:$PATH"
+command -v blood >/dev/null || { echo "Blood is not installed. See https://blood-lang.org" >&2; exit 2; }
+mkdir -p build
+
+scores() {
+  blood build bloodpoint.compat.run.main -o build/compat >/dev/null && build/compat "$@"
+}
+if [ $# -gt 0 ]; then
+  scores "$@"
+  exit
+fi
+
+failed=()
+step() {
+  local name=$1
+  shift
+  printf '\n== %s\n' "$name"
+  "$@" || failed+=("$name")
+}
+
+smoke() {
+  blood build bloodpoint.app.main -o build/bloodpoint &&
+    [ "$(build/bloodpoint --version)" = "bloodpoint 1.0.0" ]
+}
+
+step "types" blood check
+step "lint" blood lint
+step "tests" blood test --skip-tag program
+step "build" smoke
+step "program" blood test --tag program
+step "browser" compat/browser/check
+step "pdf" compat/browser/check-pdf
+step "remote" compat/browser/check-remote
+step "scores" scores
+
+echo
+if [ ${#failed[@]} -gt 0 ]; then
+  echo "FAILED: ${failed[*]}"
+  exit 1
+fi
+echo "All checks passed."

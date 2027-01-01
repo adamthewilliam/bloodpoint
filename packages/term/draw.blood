@@ -1,0 +1,177 @@
+/// Turns frames into terminal bytes. It only sends what changed since the last frame.
+namespace bloodpoint.term
+
+/// What the terminal can do beyond the basics.
+@derive(Copy, Eq, Show)
+pub struct Abilities {
+    images: ImageProtocol = .Blocks
+    /// Characters several cells tall, which Kitty 0.40 and newer has.
+    font_sizes: bool = false
+    small_text: bool = false
+    /// Whether it has 16 million colors, or only 256.
+    true_color: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub enum ImageProtocol {
+    Kitty
+    Iterm2
+    Sixel
+    /// Colored blocks, which every terminal can show.
+    Blocks
+}
+
+priv fn code(out_color: bloodpoint.core.Color, background: bool, abilities: Abilities) -> str {
+    if out_color.palette_index() is .Some(index) {
+        let base: u64 = if index < 8 { 30 } else { 82 }
+        return "${base + index.to_u64() + if background { 10u64 } else { 0u64 }}"
+    }
+    let .Rgb { r, g, b } = out_color else { return "" }
+    let kind = if background { "48" } else { "38" }
+    if abilities.true_color { "${kind};2;${r};${g};${b}" } else { "${kind};5;${nearest(r, g, b)}" }
+}
+
+/// The closest of the 256 colors.
+pub fn nearest(r: u8, g: u8, b: u8) -> u64 {
+    let best: u64 = 16
+    let least = std.u64.MAX
+    for i in 16..256u64 {
+        let .Some(.Rgb { r: x, g: y, b: z }) = bloodpoint.core.Color.from_8bit(i) else { continue }
+        let distance = squared(r, x) + squared(g, y) + squared(b, z)
+        if distance < least {
+            best = i
+            least = distance
+        }
+    }
+    best
+}
+
+priv fn squared(a: u8, b: u8) -> u64 {
+    let d = (if a > b { a - b } else { b - a }).to_u64()
+    d * d
+}
+
+/// The bytes that switch to a style, starting from nothing.
+priv fn style_bytes(style: bloodpoint.core.Style, background: Option<bloodpoint.core.Color>, abilities: Abilities) -> str {
+    let out = "\u{1b}[0"
+    if style.bold { out.push(";1") }
+    if style.italics { out.push(";3") }
+    if style.underlined { out.push(";4") }
+    if style.strikethrough { out.push(";9") }
+    if style.fg is .Some(fg) { out.push(";${code(fg, false, abilities)}") }
+    if background is .Some(bg) { out.push(";${code(bg, true, abilities)}") }
+    out.push("m")
+    out
+}
+
+/// Whether the screen has to be cleared to get from `old` to `new`. That also removes its images.
+pub fn needs_clear(new: bloodpoint.core.Frame, old: Option<bloodpoint.core.Frame>) -> bool {
+    let .Some(before) = old else { return true }
+    // Large characters cover cells below them, so they can't be updated piece by piece.
+    new.cells != before.cells && (before.size != new.size || has_large(new) || has_large(before))
+}
+
+/// The address under each cell, or nothing. Empty when there are none on the frame.
+priv fn addresses(f: bloodpoint.core.Frame) -> Vec<str> {
+    let links = f.links()
+    if links.is_empty() { return [] }
+    let out: Vec<str> = Vec.filled(f.cells.len(), "")
+    for link in links { for i in 0..link.width { out[link.row * f.size.width + link.column + i] = link.url.clone() } }
+    out
+}
+
+/// Bytes that turn what `old` shows into `new`. Without `old`, everything is drawn. `backdrop` is
+/// drawn before the text, and only when the screen is cleared.
+pub fn draw(
+    new: bloodpoint.core.Frame,
+    old: Option<bloodpoint.core.Frame>,
+    abilities: Abilities,
+    backdrop: str,
+) -> str {
+    let out = ""
+    let whole = needs_clear(new, old)
+    if whole {
+        out.push(style_bytes(bloodpoint.core.Style {}, new.background, abilities))
+        out.push("\u{1b}[2J")
+        out.push(backdrop)
+    }
+    let covered = covered_cells(new)
+    let urls = addresses(new)
+    let old_urls: Vec<str> = if whole { [] } else if old is .Some(before) { addresses(before) } else { [] }
+    let open_url = ""
+    let last: Option<(bloodpoint.core.Style, Option<bloodpoint.core.Color>)> = .None
+    for row in 0..new.size.height {
+        // The column the cursor is at, if it is on this row.
+        let cursor: Option<u64> = .None
+        for column in 0..new.size.width {
+            let at = row * new.size.width + column
+            let cell: view bloodpoint.core.Cell = new.cells[at]
+            if cell.text.is_empty() || covered[at] { continue }
+            let background = new.background_at(at)
+            if !whole {
+                let same_url = (if urls.is_empty() { "" } else { urls[at] }) == (if old_urls.is_empty() { "" } else { old_urls[at] })
+                if old is .Some(before) { if same_url && same_cell(before, new, at) { continue } }
+            } else if cell.text == " " && background == new.background && !cell.style.underlined && !cell.style.strikethrough {
+                continue
+            }
+            if cursor != .Some(column) { out.push("\u{1b}[${row + 1};${column + 1}H") }
+            if !urls.is_empty() && urls[at] != open_url {
+                open_url = urls[at].clone()
+                out.push("\u{1b}]8;;${bloodpoint.core.encoded(open_url)}\u{1b}\\")
+            }
+            let style = cell.style
+            style.code = false
+            if last != .Some((style, background)) {
+                out.push(style_bytes(style, background, abilities))
+                last = .Some((style, background))
+            }
+            if style.size > 1 && abilities.font_sizes {
+                out.push("\u{1b}]66;s=${style.size};${cell.text}\u{1b}\\")
+                cursor = .None
+            } else if style.superscript && abilities.small_text {
+                out.push("\u{1b}]66;n=1:d=2;${cell.text}\u{1b}\\")
+                cursor = .None
+            } else {
+                out.push(cell.text)
+                // Terminals disagree about the width of some emoji, so after those say where we are.
+                let ascii = cell.text.len() == 1
+                cursor = if ascii && column + 1 < new.size.width { .Some(column + 1) } else { .None }
+            }
+        }
+    }
+    if !open_url.is_empty() { out.push("\u{1b}]8;;\u{1b}\\") }
+    if last.is_some() { out.push("\u{1b}[0m") }
+    out
+}
+
+priv fn has_large(f: bloodpoint.core.Frame) -> bool {
+    for cell in f.cells { if cell.style.size > 1 { return true } }
+    false
+}
+
+/// The cells that a large character above or to the left of them reaches into.
+priv fn covered_cells(f: bloodpoint.core.Frame) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(f.cells.len(), false)
+    if !has_large(f) { return out }
+    for row in 0..f.size.height {
+        for column in 0..f.size.width {
+            let cell: view bloodpoint.core.Cell = f.cells[row * f.size.width + column]
+            let size = cell.style.size.to_u64()
+            if size <= 1 { continue }
+            for below in 1..size {
+                let at = (row + below) * f.size.width + column
+                if at < out.len() { out[at] = true }
+            }
+        }
+    }
+    out
+}
+
+priv fn same_cell(a: bloodpoint.core.Frame, b: bloodpoint.core.Frame, at: u64) -> bool {
+    let x: view bloodpoint.core.Cell = a.cells[at]
+    let y: view bloodpoint.core.Cell = b.cells[at]
+    // A wide character is only the same when its other half is still there too.
+    let tail = at + 1 < b.cells.len() && y.text != "" && b.cells[at + 1].text == ""
+    if tail && a.cells[at + 1].text != "" { return false }
+    x == y && a.background_at(at) == b.background_at(at)
+}

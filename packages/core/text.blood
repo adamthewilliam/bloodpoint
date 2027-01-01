@@ -1,0 +1,94 @@
+/// Text as written in a deck, before a theme gives its colors a meaning.
+namespace bloodpoint.core
+
+/// A color that may depend on the theme's palette.
+@derive(Eq, Show)
+pub enum RawColor {
+    Fixed(Color)
+    Palette(str)
+    ForegroundClass(str)
+    BackgroundClass(str)
+}
+
+/// Reads a color such as `red`, `palette:name`, `p:name`, `f80` or `ff8800`.
+pub fn RawColor.parse(text: str) -> Option<RawColor> {
+    let named: Option<Color> = match text {
+        "black" => .Some(.Black),
+        "white" => .Some(.White),
+        "grey" => .Some(.Grey),
+        "dark_grey" => .Some(.DarkGrey),
+        "red" => .Some(.Red),
+        "dark_red" => .Some(.DarkRed),
+        "green" => .Some(.Green),
+        "dark_green" => .Some(.DarkGreen),
+        "blue" => .Some(.Blue),
+        "dark_blue" => .Some(.DarkBlue),
+        "yellow" => .Some(.Yellow),
+        "dark_yellow" => .Some(.DarkYellow),
+        "magenta" => .Some(.Magenta),
+        "dark_magenta" => .Some(.DarkMagenta),
+        "cyan" => .Some(.Cyan),
+        "dark_cyan" => .Some(.DarkCyan),
+        _ => .None,
+    }
+    if named is .Some(color) { return .Some(.Fixed(color)) }
+    for prefix in ["palette:", "p:"] {
+        if text.starts_with(prefix) {
+            let name = text[prefix.len()..]
+            return if name.is_empty() { .None } else { .Some(.Palette(name.clone())) }
+        }
+    }
+    if !is_ascii(text) { return .None }
+    let hex = if text.len() == 3 {
+        "${text[0..1]}${text[0..1]}${text[1..2]}${text[1..2]}${text[2..3]}${text[2..3]}"
+    } else {
+        text.clone()
+    }
+    let bytes = std.enc.hex_decode_vec(hex) catch { std.Malformed { .. } => return .None }
+    if bytes.len() != 3 { return .None }
+    .Some(.Fixed(.Rgb { r: bytes[0], g: bytes[1], b: bytes[2] }))
+}
+
+priv fn is_ascii(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) >= 128 { return false } }
+    true
+}
+
+@derive(Eq, Show)
+pub struct RawStyle {
+    fg: Option<RawColor> = .None
+    bg: Option<RawColor> = .None
+    bold: bool = false
+    italics: bool = false
+    code: bool = false
+    strikethrough: bool = false
+    underlined: bool = false
+    superscript: bool = false
+    size: u8 = 1
+}
+
+/// Adds another style on top. Its colors win where it has any.
+pub fn RawStyle.merge(mut s: RawStyle, top: RawStyle) {
+    if top.fg.is_some() { s.fg = top.fg.clone() }
+    if top.bg.is_some() { s.bg = top.bg.clone() }
+    s.bold = s.bold || top.bold
+    s.italics = s.italics || top.italics
+    s.code = s.code || top.code
+    s.strikethrough = s.strikethrough || top.strikethrough
+    s.underlined = s.underlined || top.underlined
+    s.superscript = s.superscript || top.superscript
+    s.size = std.num.max(s.size, top.size)
+}
+
+/// A piece of text with one style.
+@derive(Eq, Show)
+pub struct RawText { text: str, style: RawStyle = RawStyle {} }
+
+pub fn RawText.plain(text: str) -> RawText { RawText { text: text.clone() } }
+
+/// How many cells a line takes.
+pub fn line_width(line: [RawText]) -> u64 {
+    let width: u64 = 0
+    for piece in line { width += std.text.str_width(piece.text) }
+    width
+}

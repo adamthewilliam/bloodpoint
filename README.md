@@ -47,6 +47,7 @@ On Linux, also install `clang` and `lld`. Then, in this folder:
 blood build bloodpoint.app.main --release -o bloodpoint
 ./bloodpoint examples/launch.md
 ./bloodpoint -x --transition blood_curtain examples/bloodpoint.md   # a short tour. Ctrl+E runs the code on slide 3
+./bloodpoint -X --transition blood_curtain examples/mystery.md      # a murder mystery, drawn live. Needs Python 3. Ctrl+E starts each slide
 ```
 
 ## Use it

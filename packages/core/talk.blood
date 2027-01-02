@@ -161,6 +161,19 @@ pub fn Talk.draw(t: Talk, at: At, screen: Screen, over: [Op], runs: [RunState]) 
     layout(ops, t.assets(runs), screen)?
 }
 
+/// How large the terminal of a run is: what the deck says, or else the room there is on its slide.
+pub fn Talk.terminal_size(t: Talk, run: u64, screen: Screen, runs: [RunState]) -> Size {
+    if t.runs[run].fixed_size() is .Some(size) { return size }
+    let slide = t.runs[run].slide
+    if t.runs[run].pty.is_some() {
+        let frame = try { t.draw(At { slide, step: t.slides[slide].steps() - 1 }, screen, [], runs)? }
+        if frame is .Ok(drawn) {
+            for shown in drawn.terminals { if shown.run == run { return Size { width: shown.columns, height: shown.rows } } }
+        }
+    }
+    Size { width: 80, height: 24 }
+}
+
 /// The title in plain text, or nothing if there is none.
 pub fn Slide.title_text(s: Slide) -> str {
     let out = ""

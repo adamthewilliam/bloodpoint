@@ -42,6 +42,13 @@ pub struct Run {
 @derive(Copy, Eq, Show)
 pub enum RunStatus { NotStarted, Running, Success, Failure }
 
+/// The size that the deck gives a run's terminal, if it does.
+pub fn Run.fixed_size(r: Run) -> Option<Size> {
+    let .Some(pty) = r.pty else { return .None }
+    let (.Some(width), .Some(height)) = (pty.columns, pty.rows) else { return .None }
+    .Some(Size { width: std.num.max(width, 1), height: std.num.max(height, 1) })
+}
+
 /// What a run has shown so far. Runs that haven't started are in their default state.
 pub struct RunState {
     status: RunStatus = .NotStarted

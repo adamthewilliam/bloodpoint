@@ -16,7 +16,7 @@ priv fn run_all(
         if talk.runs[i].kind == .Handover { continue }
         // Without `-x`, exports just show the code.
         if talk.runs[i].kind == .Disabled && !talk.runs[i].automatic { continue }
-        runner.start(i, talk.runs[i], size)
+        runner.start(i, talk.runs[i], talk.runs[i].fixed_size() ?? size)
     }
     let end = std.perf.now_ns() + LONGEST_NS
     while runner.is_busy() && std.perf.now_ns() < end {

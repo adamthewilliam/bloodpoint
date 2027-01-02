@@ -402,6 +402,27 @@ test "a program with its own terminal draws on the slide" {
 }
 
 @tag("program")
+test "programs that start by themselves get the size of their terminal" {
+    provide { std.os.Libc, pty.PtySys, std.sys.Host } {
+        let sized = "```bash +exec_replace +pty:30:4\nstty size; sleep 30\n```\n"
+        let w = open("sizes", sized, ["-X"])?
+        assert w.shows("4 30")
+        // The new version has more programs than the old one, and the last one fills what is left of the slide.
+        let _ = try { file("sizes.md", "```bash +exec_replace +pty:20:3\nstty size; sleep 30\n```\n\n```bash +exec_replace +pty\nstty size; sleep 30\n```\n")? }
+        assert w.shows("3 20") && w.lacks("4 30") && w.lacks("24 80")
+        w.close()
+
+        let path = file("sizes-export.md", sized.replace("; sleep 30", ""))?
+        let out = "build/screens/sizes.html"
+        let e = Window.open("build/bloodpoint", ["-X", "-E", path, "-o", out.clone()], small())?
+        assert e.ended()
+        e.close()
+        assert std.sys.Fs.read_text(out)?.contains("4 30")
+        std.sys.Fs.remove(out)?
+    }
+}
+
+@tag("program")
 test "code can take over the terminal and give it back" {
     provide { std.os.Libc, pty.PtySys, std.sys.Host } {
         let w = open("handover", "```bash +acquire_terminal\nread -p 'name? ' name; echo hello $$name; sleep 0.3\n```\n", ["-x"])?

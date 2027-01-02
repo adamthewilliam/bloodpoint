@@ -44,7 +44,11 @@ pub fn main() -> u8 fails { std.sys.IoError, bloodpoint.core.BadYaml } {
                     } }
                 }
                 let name = entry.name[0..entry.name.len() - 3].clone()
-                let page = bloodpoint.web.page(talk, [], name, .None)
+                // Exports say so when code that runs by itself isn't allowed to.
+                let runs = talk.runs.map { r => bloodpoint.core.RunState {
+                    status: if r.kind == .Disabled && r.automatic { .Failure } else { .NotStarted },
+                } }
+                let page = bloodpoint.web.page(talk, runs, name, .None)
                 std.sys.write_text("build/browser/${name}.html", page.html)?
                 // Every size a page could use, so that nothing here depends on which one it picked.
                 let sizes: Vec<str> = []
@@ -53,7 +57,7 @@ pub fn main() -> u8 fails { std.sys.IoError, bloodpoint.core.BadYaml } {
                     for slide in 0..talk.slides.len() {
                         let steps: Vec<str> = []
                         for step in 0..talk.slides[slide].steps() {
-                            let frame = talk.draw(bloodpoint.core.At { slide, step }, bloodpoint.core.Screen.new(size), [], []) catch {
+                            let frame = talk.draw(bloodpoint.core.At { slide, step }, bloodpoint.core.Screen.new(size), [], runs) catch {
                                 bloodpoint.core.TooSmall { .. } => bloodpoint.core.Frame.blank(size)
                             }
                             steps.push(rows(frame))
@@ -67,7 +71,7 @@ pub fn main() -> u8 fails { std.sys.IoError, bloodpoint.core.BadYaml } {
                 std.sys.write_text("build/browser/${name}.js", "want[${std.json.encode(name.clone())}]={${std.text.join(sizes, ",")}};\n")?
                 // What the pages of a PDF should say, and where their links should go.
                 let pages: Vec<str> = []
-                for frames in talk.draw_fitting([], bloodpoint.core.WIDE).slides {
+                for frames in talk.draw_fitting(runs, bloodpoint.core.WIDE).slides {
                     let last: view bloodpoint.core.Frame = frames[frames.len() - 1]
                     let urls = last.links().map { l => std.json.encode(bloodpoint.core.encoded(l.url)) }
                     pages.push("{\"text\":${std.json.encode(bloodpoint.web.accessible_text(last))},\"links\":[${std.text.join(urls, ",")}]}")

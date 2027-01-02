@@ -159,7 +159,10 @@ priv fn Stage.load(mut s: Stage) needs { std.sys.Fs, std.sys.Process, std.sys.En
             let _ = runner.close()
             s.gallery = Gallery.new(std.perf.now_ns())
             s.gallery.update(talk)
-            for i in 0..talk.runs.len() { if talk.runs[i].automatic && !s.plan.presenter { s.runner.start(i, talk.runs[i], s.terminal_size(i)) } }
+            for i in 0..talk.runs.len() {
+                if !talk.runs[i].automatic || s.plan.presenter { continue }
+                s.runner.start(i, talk.runs[i], talk.terminal_size(i, s.slide_screen(), []))
+            }
             s.talk = .Some(talk)
             if s.plan.validate_overflows { s.check_overflow() }
         }
@@ -171,18 +174,6 @@ priv fn Stage.check_overflow(mut s: Stage) {
     if talk.overflows(s.slide_screen()) is .Some((slide, rows)) {
         s.problem = .Some("slide ${slide + 1} doesn't fit: ${rows} more rows are needed")
     }
-}
-
-/// How large the terminal of a run is on the screen as it is now.
-priv fn Stage.terminal_size(s: Stage, run: u64) -> bloodpoint.core.Size {
-    if s.painted is .Some(frame) {
-        for t in frame.terminals { if t.run == run { return bloodpoint.core.Size { width: t.columns, height: t.rows } } }
-    }
-    let size = bloodpoint.core.Size { width: 80, height: 24 }
-    if s.talk is .Some(talk) {
-        if talk.runs[run].pty is .Some(pty) { size = bloodpoint.core.Size { width: pty.columns ?? 80, height: pty.rows ?? 24 } }
-    }
-    size
 }
 
 // --- Drawing ------------------------------------------------------------------------------------
@@ -395,7 +386,7 @@ priv fn Stage.obey(
         for i in talk.runs_at(s.session.at) {
             if talk.runs[i].automatic || s.runner.states[i].status != .NotStarted { continue }
             if talk.runs[i].kind == .Handover { return .Handover(i) }
-            s.runner.start(i, talk.runs[i], s.terminal_size(i))
+            s.runner.start(i, talk.runs[i], talk.terminal_size(i, s.slide_screen(), s.runner.states))
         }
         return .Continue
     }
